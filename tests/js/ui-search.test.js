@@ -21,7 +21,7 @@ vi.mock('../../static/map.js', () => ({
 vi.mock('../../static/status.js', () => ({ announce: vi.fn() }));
 
 const { ui, search } = await import('../../static/ui.js');
-const { state } = await import('../../static/state.js');
+const { state, settings } = await import('../../static/state.js');
 
 // Flush all pending microtasks (fetch → .json() → .then chains, two deep).
 function settle() {
@@ -42,6 +42,8 @@ beforeEach(() => {
   state.vehicles = new Map();
   state.allStops = new Map();
   state.map = { setView: vi.fn(), getCenter: () => ({ lat: 49.3, lng: 8.6 }) };
+  settings.providers = [];
+  settings.current = { disabledProviders: [] };
   search._asyncLines = [];
   search._asyncStops = [];
   search._localLines = [];
@@ -137,6 +139,75 @@ describe('search.doSearch', () => {
     const names = search._localStops.map((r) => r.stop.name);
     expect(names.filter((n) => n === 'Sandhausen Rathaus').length).toBe(1);
     expect(search._localStops.some((r) => r.stop._disambig)).toBe(true);
+  });
+
+  it('filters local lines/stops from disabled providers', () => {
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    state.vehicles = new Map([
+      [
+        'b',
+        {
+          data: {
+            jid: 'b',
+            line: '721',
+            lineFull: 'Bus 721',
+            source: 'bw',
+            stops: [],
+          },
+        },
+      ],
+      [
+        'r',
+        {
+          data: {
+            jid: 'r',
+            line: '721',
+            lineFull: 'Bus 721',
+            source: 'rmv',
+            stops: [],
+          },
+        },
+      ],
+    ]);
+    state.allStops = new Map([
+      ['b', { data: { name: 'Sandhausen BW', lat: 49.34, lon: 8.66, source: 'bw' } }],
+      ['r', { data: { name: 'Sandhausen RMV', lat: 49.34, lon: 8.66, source: 'rmv' } }],
+    ]);
+    search.doSearch('sandhausen');
+    expect(search._localStops.map((r) => r.stop.source)).toEqual(['bw']);
+    expect(search._localLines).toEqual([]);
+    search.doSearch('721');
+    expect(search._localLines.map((r) => r.vehicle.source)).toEqual(['bw']);
+  });
+
+  it('filters remote results from disabled providers', async () => {
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    window.fetch = vi.fn((url) => {
+      if (url.includes('/search')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              results: [
+                { extId: 'B', name: 'BW Stop', lat: 49, lon: 8, source: 'bw' },
+                { extId: 'R', name: 'RMV Stop', lat: 49, lon: 8, source: 'rmv' },
+              ],
+            }),
+        });
+      }
+      return new Promise(() => {});
+    });
+    search.doSearch('stop');
+    await settle();
+    expect(search._asyncStops.map((r) => r.stop.extId)).toEqual(['B']);
   });
 
   it('fires the remote line_search for a short line-like query with no local hit', async () => {

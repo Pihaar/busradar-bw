@@ -1,6 +1,6 @@
 {
-  "name": "Busradar Baden-Württemberg",
-  "short_name": "Busradar BW",
+  "name": "Busradar Deutschland",
+  "short_name": "Busradar DE",
   "id": "/",
   "start_url": "/",
   "scope": "/",
@@ -10,7 +10,7 @@
   "dir": "ltr",
   "theme_color": "#0a0e1a",
   "background_color": "#0a0e1a",
-  "description": "Live-Bustracker für Baden-Württemberg",
+  "description": "Live-Bustracker für Busse und Züge in Deutschland",
   "icons": [
     {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
     {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},

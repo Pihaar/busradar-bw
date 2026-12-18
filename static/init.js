@@ -5,7 +5,7 @@
 import './debug.js';
 import { CONFIG } from './config.js';
 import { state, settings, t, parseCoord, parseZoom } from './state.js';
-import { urlState } from './api.js';
+import { api, urlState } from './api.js';
 import {
   mapModule,
   markers,
@@ -16,7 +16,15 @@ import {
   removeUserLocationMarker,
 } from './map.js';
 import { ui, search } from './ui.js';
-import { startStream, notifyViewportChange, refresh, showError, announce } from './refresh.js';
+import { updateFeedWarning } from './status.js';
+import {
+  startStream,
+  notifyViewportChange,
+  refresh,
+  showError,
+  announce,
+  setTrainTracking,
+} from './refresh.js';
 
 var SETTINGS_KEY = 'busradar_settings_v1';
 
@@ -74,6 +82,9 @@ settings._bindUI = function () {
         // snap loop iterates an already-empty store.
         if (state.selectedJid) ui.closePanel();
         markers.clearVehicles();
+        if (opt.dataset.value === 'REPORT_ONLY' && state.trainsEnabled) {
+          setTrainTracking(false);
+        }
       }
       self._applyPosModeConstraint();
       if (opt.dataset.value === 'CALC') {
@@ -84,6 +95,14 @@ settings._bindUI = function () {
         );
       }
       notifyViewportChange();
+    });
+  });
+
+  document.querySelectorAll('#setting-trains .settings-opt').forEach(function (opt) {
+    opt.addEventListener('click', function () {
+      var enabled = opt.dataset.value === 'on';
+      if (enabled === state.trainsEnabled) return;
+      setTrainTracking(enabled);
     });
   });
 
@@ -252,11 +271,53 @@ settings._bindUI = function () {
   });
 };
 
+function _loadProviders() {
+  api
+    .getSources()
+    .then(function (data) {
+      var list = data && Array.isArray(data.sources) ? data.sources : [];
+      settings.providers = list
+        .filter(function (p) {
+          return p && typeof p.id === 'string' && p.id && typeof p.label === 'string';
+        })
+        .slice(0, 50);
+      settings.updateFeedHealth(settings.providers);
+      settings.renderProviders();
+      updateFeedWarning(settings.getFeedWarnings());
+      if (settings.current && settings.current.disabledProviders.length > 0) {
+        stopsLayer.reloadForProviders();
+        notifyViewportChange();
+      }
+    })
+    .catch(function () {
+      settings.providers = [];
+      settings.feedHealth = {};
+      settings.renderProviders();
+      updateFeedWarning([]);
+    });
+}
+
 // === INIT ===
 function init() {
   settings.init();
   settings._bindUI();
   settings._applyPosModeConstraint();
+  settings._onProvidersChanged = function () {
+    var enabled = settings._enabledSourceIds();
+    if (state.selectedJid) ui.closePanel();
+    if (
+      state.selectedStop &&
+      state.selectedStop.source &&
+      enabled !== null &&
+      enabled.indexOf(state.selectedStop.source) < 0
+    ) {
+      ui.closePanel();
+    }
+    markers.clearVehicles();
+    stopsLayer.reloadForProviders();
+    updateFeedWarning(settings.getFeedWarnings());
+    notifyViewportChange();
+  };
 
   // Resolve the first viewport from the URL hash BEFORE creating the map, so
   // the initial tiles are for the shared-link region, not the default center
@@ -292,6 +353,7 @@ function init() {
   state._pendingRestore = params.jid ? params : null;
   state._restoreInProgress = !!state._pendingRestore;
   startStream();
+  _loadProviders();
 
   // Stops do not need the vehicles stream: resolve them now so the map centers
   // on the shared stop instead of staying at the fallback viewport.

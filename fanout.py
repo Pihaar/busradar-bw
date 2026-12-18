@@ -1,5 +1,5 @@
 """
-Busradar BW — SSE Subscriber Fanout
+Busradar DE — SSE Subscriber Fanout
 
 Single-process subscriber registry + tick-fanout for the SSE stack.
 
@@ -130,6 +130,12 @@ class Subscriber:
     ip: str  # canonicalized (IPv4 /32 or IPv6 /64)
     viewport: tuple[float, float, float, float] | None = None  # (swLat, swLon, neLat, neLon)
     pos_mode: str = "CALC"  # "CALC" or "REPORT_ONLY"
+    # None = all configured bus sources; tuple limits the vehicle fetch to
+    # these source keys. Empty tuple = user disabled every provider.
+    enabled_sources: tuple[str, ...] | None = None
+    # Monotonic deadline for the opt-in train layer. None = disabled. The
+    # server enforces the 30-minute cap independently of the client countdown.
+    trains_until: float | None = None
     selection: JourneySelection | StationSelection | None = None
     selection_seq: int = (
         0  # monotonic; bumped on /select POST so the SSE loop can discard stale fetch results

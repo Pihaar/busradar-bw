@@ -1,5 +1,5 @@
 """
-Busradar BW — FastAPI Backend Proxy
+Busradar DE — FastAPI Backend Proxy
 
 Proxies requests to the HAFAS mgate.exe API, adding input validation,
 rate limiting, caching, and security headers.
@@ -98,6 +98,7 @@ from sse_handler import (  # noqa: F401
     ViewportPayload,
     _check_origin,
     _client_ip,
+    _dedup_vehicles,
     _err_response,
     _fetch_for_selection,
     _fetch_journey_for_subscriber,
@@ -113,8 +114,10 @@ from sse_handler import (  # noqa: F401
     _rate_check_request,
     _read_body_with_limit,
     client_activity,
+    feed_health_snapshot,
     handle_select,
     handle_sse_stream,
+    handle_trains,
     handle_viewport,
     steig_warm_loop,
     tag_board_result,
@@ -227,7 +230,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.client = httpx.AsyncClient(
         timeout=UPSTREAM_TIMEOUT,
         limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
-        headers={"Content-Type": "application/json", "User-Agent": "BusradarBW/1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "BusradarDE/1.0"},
     )
     log.info("httpx client started")
 
@@ -359,7 +362,7 @@ async def schedule_daily_rebuild_wrapper(app: FastAPI) -> None:
             app.state.stops_rebuilding = False
 
 
-app = FastAPI(title="Busradar BW", lifespan=lifespan)
+app = FastAPI(title="Busradar DE", lifespan=lifespan)
 
 
 @app.exception_handler(Exception)
@@ -532,7 +535,11 @@ async def get_stops(
         if dist <= radius:
             filtered.append(s)
 
-    return {"stops": filtered, "count": len(filtered)}
+    return {
+        "stops": filtered,
+        "count": len(filtered),
+        "builtAt": stops_data.get("built_at"),
+    }
 
 
 @app.get("/api/search")
@@ -610,30 +617,13 @@ async def get_journey(request: Request, body: JourneyRequest) -> dict[str, Any] 
             content={"error": "rate_limit", "scope": "ip"},
             headers={"Retry-After": "1"},
         )
-    now = time.time()
-    cached = _journey_cache.get(body.jid)
-    if cached and (now - cached[0]) < _JOURNEY_CACHE_TTL:
-        return cached[1]
-
-    hafas_req = {"jid": body.jid, "getPolyline": True}
-    res = await _hafas_call_via_app(request.app, "JourneyDetails", hafas_req)
+    res = await _fetch_journey_for_subscriber(request.app, body.jid)
 
     if "error" in res:
         # Opaque client-facing reason — same shape as the SSE path. Internal
         # taxonomy (`upstream_unavailable`, `upstream_timeout`, etc.) stays in
         # logs but never reaches the wire.
         return JSONResponse(status_code=502, content={"error": "upstream"})
-
-    # Cache write + eviction under the same lock the SSE singleflight path
-    # uses, otherwise concurrent eviction's `sorted(...)` over the live dict
-    # can race the SSE writer with a "dictionary changed size during iteration"
-    # RuntimeError.
-    async with _journey_cache_lock:
-        _journey_cache[body.jid] = (time.time(), res)
-        if len(_journey_cache) > 200:
-            oldest = sorted(_journey_cache, key=lambda k: _journey_cache[k][0])[:100]
-            for k in oldest:
-                _journey_cache.pop(k, None)
 
     return res
 
@@ -680,36 +670,52 @@ async def get_stationboard(
             headers={"Retry-After": "1"},
         )
 
-    now = time.time()
-    cache_key = (body.lid, body.type.value, body.dur)
-    cached = _stationboard_cache.get(cache_key)
-    if cached and (now - cached[0]) < _STATIONBOARD_CACHE_TTL:
-        res = cached[1]
-    else:
-        hafas_req = {
-            "stbLoc": {"lid": body.lid},
-            "type": body.type.value,
-            "dur": body.dur,
-            "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "32"}],
-        }
+    res = await _fetch_stationboard_for_subscriber(request.app, body.lid, body.type.value, body.dur)
 
-        res = await _hafas_call_via_app(request.app, "StationBoard", hafas_req)
-
-        if "error" in res:
-            return JSONResponse(status_code=502, content={"error": "upstream"})
-
-        async with _stationboard_cache_lock:
-            _stationboard_cache[cache_key] = (time.time(), res)
-            if len(_stationboard_cache) > 500:
-                oldest = sorted(_stationboard_cache, key=lambda k: _stationboard_cache[k][0])[:250]
-                for k in oldest:
-                    _stationboard_cache.pop(k, None)
+    if "error" in res:
+        return JSONResponse(status_code=502, content={"error": "upstream"})
 
     # Tag Steig-family DEP boards so the client's FIRST (REST) render is already
     # platform-filtered when the cache is warm — no waiting for an SSE tick.
     # Applied on both the cache-hit and fresh paths; a shallow copy, the cached
     # `res` stays untagged. Ordinary stops are returned unchanged.
     return tag_board_result(request.app, body.lid, body.type.value, res)
+
+
+@app.get("/api/sources")
+async def sources() -> dict[str, Any]:
+    """Bus providers shown in the client's provider submenu.
+
+    The train source is intentionally absent: it is controlled by the separate
+    train-tracking toggle. Neither AIDs nor endpoints are exposed.
+    """
+    seen: set[str] = set()
+    health = {item["id"]: item for item in feed_health_snapshot()}
+    out: list[dict[str, Any]] = []
+    for src in busradar_config.bus_sources():
+        key = str(src.get("id") or "")
+        # Without an id there is no stable client-side key; such a source stays
+        # always enabled and is not shown in the menu.
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        entry: dict[str, Any] = {
+            "id": key,
+            "label": busradar_config.source_label(src),
+        }
+        observed = health.get(
+            key,
+            {"status": "unknown", "lastRealtime": None, "checkedAt": None},
+        )
+        entry.update(
+            {
+                "status": observed["status"],
+                "lastRealtime": observed["lastRealtime"],
+                "checkedAt": observed["checkedAt"],
+            }
+        )
+        out.append(entry)
+    return {"sources": out}
 
 
 @app.get("/api/health")
@@ -753,7 +759,7 @@ async def line_search(
     request: Request,
     q: str = Query(min_length=1, max_length=10),
 ) -> dict[str, Any] | JSONResponse:
-    """Search for active bus lines BW-wide."""
+    """Search for active bus lines across all configured sources."""
     if not _rate_check_request(request, sub=None):
         return JSONResponse(
             status_code=429,
@@ -761,26 +767,54 @@ async def line_search(
             headers={"Retry-After": "1"},
         )
     q_lower = q.strip().lower()
+    sources = busradar_config.bus_sources()
+    primary = busradar_config.primary_source()
+    multi_source = len(sources) > 1
+    cache_key = (
+        "multi:" + ",".join(str(s.get("id") or "") for s in sources) if multi_source else "bw"
+    )
     now = time.time()
-    cached = _line_search_cache.get("bw")
+    cached = _line_search_cache.get(cache_key)
     if cached and (now - cached[0]) < _LINE_SEARCH_CACHE_TTL:
         all_vehicles = cached[1]
     else:
-        hafas_req = {
-            "ring": {
-                "cCrd": {"x": 9_000_000, "y": 48_800_000},
-                "maxDist": 200000,
-            },
-            "perSize": 120,
-            "perStep": 10,
-            "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "32"}],
-            "trainPosMode": "CALC",
-        }
-        res = await _hafas_call_via_app(request.app, "JourneyGeoPos", hafas_req)
-        if "error" in res:
-            return JSONResponse(status_code=502, content={"error": "upstream"})
-        all_vehicles = _flatten_vehicles(res)
-        _line_search_cache["bw"] = (now, all_vehicles)
+        if multi_source:
+            entries = []
+            for src in sources:
+                req = _line_search_request(src)
+                if req is None and src is primary:
+                    req = _legacy_line_search_request(src)
+                if req is not None:
+                    entries.append((src, req))
+            results = await asyncio.gather(
+                *[
+                    _hafas_call_via_app(request.app, "JourneyGeoPos", req, source=src)
+                    for src, req in entries
+                ]
+            )
+            vehicles: list[dict[str, Any]] = []
+            errors: list[dict[str, Any]] = []
+            for (src, _req), res in zip(entries, results, strict=True):
+                if "error" in res:
+                    errors.append(res)
+                    continue
+                source_id = str(src.get("id") or "")
+                for vehicle in _flatten_vehicles(res):
+                    vehicle["source"] = source_id
+                    vehicles.append(vehicle)
+            if errors and len(errors) == len(results):
+                return JSONResponse(status_code=502, content={"error": "upstream"})
+            all_vehicles = _dedup_vehicles(vehicles)
+        else:
+            single_src = sources[0] if sources else None
+            single_req = _line_search_request(single_src) if single_src is not None else None
+            if single_req is None:
+                single_req = _legacy_line_search_request(single_src)
+            res = await _hafas_call_via_app(request.app, "JourneyGeoPos", single_req)
+            if "error" in res:
+                return JSONResponse(status_code=502, content={"error": "upstream"})
+            all_vehicles = _flatten_vehicles(res)
+        _line_search_cache[cache_key] = (now, all_vehicles)
 
     matches = []
     seen_jids = set()
@@ -793,6 +827,49 @@ async def line_search(
             seen_jids.add(v["jid"])
 
     return {"vehicles": matches, "count": len(matches)}
+
+
+def _legacy_line_search_request(source: dict[str, Any] | None) -> dict[str, Any]:
+    return {
+        "ring": {"cCrd": {"x": 9_000_000, "y": 48_800_000}, "maxDist": 200_000},
+        "perSize": 120,
+        "perStep": 10,
+        "jnyFltrL": [
+            {
+                "type": "PROD",
+                "mode": "INC",
+                "value": busradar_config.source_bus_filter(source or {}),
+            }
+        ],
+        "trainPosMode": "CALC",
+    }
+
+
+def _line_search_request(source: dict[str, Any]) -> dict[str, Any] | None:
+    bbox = busradar_config.source_bbox(source)
+    if bbox is None:
+        return None
+    south, west, north, east = bbox
+    return {
+        "rect": {
+            "llCrd": {"x": round(west * 1_000_000), "y": round(south * 1_000_000)},
+            "urCrd": {"x": round(east * 1_000_000), "y": round(north * 1_000_000)},
+        },
+        "perSize": 120,
+        "perStep": 10,
+        # RMV returns >1000 journeys with this cap; DB-regio endpoints cap at
+        # 1000 themselves. If a DB source ever exceeds 1000 active buses, this
+        # needs a tiled second query.
+        "maxJny": 5000,
+        "jnyFltrL": [
+            {
+                "type": "PROD",
+                "mode": "INC",
+                "value": busradar_config.source_bus_filter(source),
+            }
+        ],
+        "trainPosMode": "CALC",
+    }
 
 
 # --- Templated static assets ---
@@ -948,6 +1025,11 @@ async def stream_viewport(request: Request) -> JSONResponse:
 @app.post("/api/stream/select")
 async def stream_select(request: Request) -> JSONResponse:
     return await handle_select(request)
+
+
+@app.post("/api/stream/trains")
+async def stream_trains(request: Request) -> JSONResponse:
+    return await handle_trains(request)
 
 
 @app.get("/sw.js")

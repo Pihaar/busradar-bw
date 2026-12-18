@@ -10,10 +10,14 @@ timers, no sleeps.
 from __future__ import annotations
 
 import asyncio
+import json
+import math
+import time
 
 import pytest
 from starlette.requests import Request
 
+import busradar_config
 import fanout
 import proxy
 import sse_handler
@@ -230,6 +234,149 @@ class TestEventGeneratorTickVehicles:
         assert "secret-detail" not in errs[0]
 
 
+class TestEventGeneratorTrains:
+    @staticmethod
+    async def _ok_trains(*_args):
+        return {"trains": [{"jid": "T", "line": "RE1", "lat": 49.1, "lon": 8.1}]}
+
+    @pytest.mark.asyncio
+    async def test_trains_emitted_when_enabled(self):
+        def setup(sub):
+            sub.viewport = (49.0, 8.0, 49.6, 9.0)
+            sub.trains_until = time.monotonic() + 60
+
+        frames, _ = await _drive(
+            setup,
+            [lambda: None],
+            {
+                "_fetch_vehicles_for_viewport": _ok_vehicles,
+                "_fetch_trains_for_viewport": self._ok_trains,
+            },
+        )
+        trains = [f for f in frames if f.startswith("event: trains\n")]
+        assert len(trains) == 1
+        assert '"enabled":true' in trains[0]
+        assert '"jid":"T"' in trains[0]
+
+    @pytest.mark.asyncio
+    async def test_expired_gate_emits_disabled_without_fetch(self):
+        called = []
+
+        async def trains(app, vp):
+            called.append(1)
+            return {"trains": []}
+
+        def setup(sub):
+            sub.viewport = (49.0, 8.0, 49.6, 9.0)
+            sub.trains_until = time.monotonic() - 1
+
+        frames, _ = await _drive(
+            setup,
+            [lambda: None],
+            {
+                "_fetch_vehicles_for_viewport": _ok_vehicles,
+                "_fetch_trains_for_viewport": trains,
+            },
+        )
+        assert not called
+        assert any(f.startswith("event: trains\n") and '"expired":true' in f for f in frames)
+
+    @pytest.mark.asyncio
+    async def test_train_fetch_error_emits_empty_upstream(self):
+        async def trains(app, vp):
+            return {"error": "upstream_error"}
+
+        def setup(sub):
+            sub.viewport = (49.0, 8.0, 49.6, 9.0)
+            sub.trains_until = time.monotonic() + 60
+
+        frames, _ = await _drive(
+            setup,
+            [lambda: None],
+            {
+                "_fetch_vehicles_for_viewport": _ok_vehicles,
+                "_fetch_trains_for_viewport": trains,
+            },
+        )
+        assert any(
+            f.startswith("event: trains\n") and '"error":"upstream"' in f and '"trains":[]' in f
+            for f in frames
+        )
+
+    @pytest.mark.asyncio
+    async def test_train_fetch_exception_emits_empty_upstream(self):
+        async def trains(app, vp):
+            raise RuntimeError("boom")
+
+        def setup(sub):
+            sub.viewport = (49.0, 8.0, 49.6, 9.0)
+            sub.trains_until = time.monotonic() + 60
+
+        frames, _ = await _drive(
+            setup,
+            [lambda: None],
+            {
+                "_fetch_vehicles_for_viewport": _ok_vehicles,
+                "_fetch_trains_for_viewport": trains,
+            },
+        )
+        assert any(f.startswith("event: trains\n") and '"error":"upstream"' in f for f in frames)
+
+    @pytest.mark.asyncio
+    async def test_no_viewport_emits_enabled_empty(self):
+        called = []
+
+        async def trains(app, vp):
+            called.append(1)
+            return {"trains": []}
+
+        def setup(sub):
+            sub.viewport = None
+            sub.trains_until = time.monotonic() + 60
+
+        frames, _ = await _drive(setup, [lambda: None], {"_fetch_trains_for_viewport": trains})
+        assert not called
+        assert any(f.startswith("event: trains\n") and '"enabled":true' in f for f in frames)
+
+    @pytest.mark.asyncio
+    async def test_report_only_skip_keeps_train_fetch(self):
+        def setup(sub):
+            sub.viewport = (49.0, 8.0, 49.6, 9.0)
+            sub.pos_mode = "REPORT_ONLY"
+            sub.last_emitted_tick_push_seq = 0
+            sub.trains_until = time.monotonic() + 60
+
+        frames, _ = await _drive(
+            setup,
+            [lambda: None],
+            {
+                "_fetch_vehicles_for_viewport": _ok_vehicles,
+                "_fetch_trains_for_viewport": self._ok_trains,
+            },
+        )
+        assert any(f.startswith("event: trains\n") for f in frames)
+        assert not any(f.startswith("event: vehicles\n") for f in frames)
+
+    @pytest.mark.asyncio
+    async def test_non_dict_train_result_emits_nothing(self):
+        async def trains(app, vp):
+            return []
+
+        def setup(sub):
+            sub.viewport = (49.0, 8.0, 49.6, 9.0)
+            sub.trains_until = time.monotonic() + 60
+
+        frames, _ = await _drive(
+            setup,
+            [lambda: None],
+            {
+                "_fetch_vehicles_for_viewport": _ok_vehicles,
+                "_fetch_trains_for_viewport": trains,
+            },
+        )
+        assert not any(f.startswith("event: trains\n") for f in frames)
+
+
 class TestEventGeneratorConnectedCount:
     @pytest.mark.asyncio
     async def test_connected_re_emitted_when_count_changes_on_tick(self):
@@ -417,6 +564,54 @@ class TestEventGeneratorFinallyCleanup:
         assert frames  # subscribe/connected still emitted
 
 
+class TestFetchSubVehicles:
+    @pytest.mark.asyncio
+    async def test_returns_none_without_viewport(self, monkeypatch):
+        calls = []
+
+        async def fake(app, viewport, pos_mode, sources=None):
+            calls.append((viewport, pos_mode, sources))
+            return {"vehicles": []}
+
+        monkeypatch.setattr(sse_handler, "_fetch_vehicles_for_viewport", fake)
+        sub = fanout.Subscriber("c", "127.0.0.1")
+        assert await sse_handler._fetch_sub_vehicles(None, sub) is None
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_legacy_call_omits_provider_argument(self, monkeypatch):
+        calls = []
+
+        async def fake(app, viewport, pos_mode):
+            calls.append((viewport, pos_mode))
+            return {"vehicles": []}
+
+        monkeypatch.setattr(sse_handler, "_fetch_vehicles_for_viewport", fake)
+        sub = fanout.Subscriber(
+            "c", "127.0.0.1", viewport=(49.0, 8.0, 49.5, 9.0), enabled_sources=None
+        )
+        assert await sse_handler._fetch_sub_vehicles(None, sub) == {"vehicles": []}
+        assert calls == [((49.0, 8.0, 49.5, 9.0), "CALC")]
+
+    @pytest.mark.asyncio
+    async def test_provider_selection_is_forwarded(self, monkeypatch):
+        calls = []
+
+        async def fake(app, viewport, pos_mode, sources=None):
+            calls.append((viewport, pos_mode, sources))
+            return {"vehicles": []}
+
+        monkeypatch.setattr(sse_handler, "_fetch_vehicles_for_viewport", fake)
+        sub = fanout.Subscriber(
+            "c",
+            "127.0.0.1",
+            viewport=(49.0, 8.0, 49.5, 9.0),
+            enabled_sources=("rmv",),
+        )
+        assert await sse_handler._fetch_sub_vehicles(None, sub) == {"vehicles": []}
+        assert calls == [((49.0, 8.0, 49.5, 9.0), "CALC", ("rmv",))]
+
+
 # === _fetch_vehicles_for_viewport (180-255) ===
 
 
@@ -444,6 +639,24 @@ class TestFetchVehiclesForViewport:
         assert len(out["serverDate"]) == 8 and out["serverDate"].isdigit()
 
     @pytest.mark.asyncio
+    async def test_ring_radius_covers_viewport_diagonal(self, monkeypatch):
+        seen = {}
+
+        async def fake(app, method, req):
+            seen.update(req)
+            return {"jnyL": []}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: [])
+        vp = (49.0, 8.0, 49.1, 8.1)
+        await sse_handler._fetch_vehicles_for_viewport(None, vp, "CALC")
+        lat_span = 0.1 * 111_000
+        lon_span = 0.1 * 111_000 * math.cos(math.radians(49.05))
+        expected = int(min(80_000, math.hypot(lat_span / 2, lon_span / 2)))
+        assert seen["ring"]["maxDist"] == expected
+        assert expected > int(max(lat_span, lon_span) / 2)
+
+    @pytest.mark.asyncio
     async def test_upstream_error(self, monkeypatch):
         async def fake(app, method, req):
             return {"error": "upstream_unavailable"}
@@ -464,6 +677,19 @@ class TestFetchVehiclesForViewport:
         monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: [])
         await sse_handler._fetch_vehicles_for_viewport(None, (49.0, 8.0, 49.6, 9.0), "BOGUS")
         assert seen["mode"] == "CALC"
+
+    @pytest.mark.asyncio
+    async def test_report_only_requests_calc_report_mode(self, monkeypatch):
+        seen = {}
+
+        async def fake(app, method, req):
+            seen["mode"] = req["trainPosMode"]
+            return {"jnyL": []}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: [])
+        await sse_handler._fetch_vehicles_for_viewport(None, (49.0, 8.0, 49.6, 9.0), "REPORT_ONLY")
+        assert seen["mode"] == "CALC_REPORT"
 
     @pytest.mark.asyncio
     async def test_singleflight_collapses_concurrent(self, monkeypatch):
@@ -714,6 +940,801 @@ class TestHandleSelectGenericException:
         assert resp.status_code == 422
         assert resp.json()["error"] == "invalid_payload"
         sse_handler._post_rate_per_ip.clear()
+
+
+class TestDedupVehicles:
+    def test_same_source_simultaneous_trips_are_kept(self):
+        def jid(serial):
+            return (
+                f"2|#VN#1#ST#1#PI#0#ZI#{serial}#TA#0#DA#151226#1S#4407120#1T#1310#"
+                "LS#4407146#LT#1320#PU#80#RT#1#CA#Bus#ZE#720#ZB#Bus  720#"
+            )
+
+        vehicles = [
+            {
+                "jid": jid(i),
+                "line": "720",
+                "direction": "St. Leon-Rot Reilinger Straße",
+                "lat": 49.3,
+                "lon": 8.6,
+                "delay": None,
+                "source": "bw",
+            }
+            for i in range(5)
+        ]
+        assert len(sse_handler._dedup_vehicles(vehicles)) == 5
+
+    def test_same_source_close_same_line_is_not_dropped(self):
+        vehicles = [
+            {
+                "jid": f"J{i}",
+                "line": "720",
+                "direction": "X",
+                "lat": 49.3,
+                "lon": 8.6,
+                "source": "bw",
+            }
+            for i in range(2)
+        ]
+        assert len(sse_handler._dedup_vehicles(vehicles)) == 2
+
+    def test_distance_m(self):
+        assert sse_handler._distance_m(49.0, 8.0, 49.0, 8.0) == 0
+        assert 110 < sse_handler._distance_m(49.0, 8.0, 49.001, 8.0) < 112
+
+    def test_exact_jid_duplicate_kept_once(self):
+        vehicles = [
+            {"jid": "A", "line": "1", "direction": "X", "lat": 49.0, "lon": 8.0},
+            {"jid": "A", "line": "1", "direction": "X", "lat": 49.1, "lon": 8.1},
+        ]
+        assert sse_handler._dedup_vehicles(vehicles) == [vehicles[0]]
+
+    def test_exact_jid_duplicate_prefers_live_data(self):
+        dry = {
+            "jid": "A",
+            "line": "1",
+            "direction": "X",
+            "lat": 49.0,
+            "lon": 8.0,
+            "delay": None,
+            "source": "rmv",
+        }
+        live = dict(dry, lat=49.1, lon=8.1, delay=5, source="bw")
+        assert sse_handler._dedup_vehicles([dry, live]) == [live]
+        assert sse_handler._dedup_vehicles([live, dry]) == [live]
+
+    def test_near_duplicate_without_jid_dropped(self):
+        vehicles = [
+            {"lineFull": "Bus 1", "direction": "X", "lat": 49.0, "lon": 8.0},
+            {"lineFull": "Bus 1", "direction": "X", "lat": 49.0001, "lon": 8.0001},
+        ]
+        assert sse_handler._dedup_vehicles(vehicles) == [vehicles[0]]
+
+    def test_far_or_different_line_kept_and_close_same_line_dropped(self):
+        vehicles = [
+            {"lineFull": "Bus 1", "direction": "X", "lat": 49.0, "lon": 8.0},
+            {"lineFull": "Bus 1", "direction": "X", "lat": 49.1, "lon": 8.1},
+            {"lineFull": "Bus 2", "direction": "X", "lat": 49.0, "lon": 8.0},
+            {"lineFull": "Bus 1", "direction": "Y", "lat": 49.0001, "lon": 8.0001},
+        ]
+        out = sse_handler._dedup_vehicles(vehicles)
+        assert out == [vehicles[0], vehicles[1], vehicles[2]]
+
+    def test_missing_or_non_numeric_coordinates_kept(self):
+        vehicles = [
+            {"lineFull": "Bus 1", "direction": "X"},
+            {"lineFull": "Bus 1", "direction": "X", "lat": "49", "lon": "8"},
+        ]
+        assert len(sse_handler._dedup_vehicles(vehicles)) == 2
+
+    @staticmethod
+    def _jid(line, date, start, end, serial="1"):
+        return (
+            f"2|#VN#1#ST#1#PI#0#ZI#{serial}#TA#1#DA#{date}#1S#1#1T#{start}#"
+            f"LS#2#LT#{end}#PU#80#RT#1#CA#Bus#ZE#{line}#ZB#Bus  {line}#"
+        )
+
+    def test_trip_key_uses_jid_fields_and_line_fallback(self):
+        vehicle = {
+            "jid": self._jid("721", "51126", "2157", "2225"),
+            "line": "721",
+        }
+        assert sse_handler._trip_key(vehicle) == ("721", "51126", "2157", "2225")
+        vehicle["line"] = ""
+        assert sse_handler._trip_key(vehicle) == ("721", "51126", "2157", "2225")
+        assert sse_handler._trip_key({"jid": "plain", "line": "721"}) is None
+
+    def test_same_trip_far_apart_merges_and_prefers_live_data(self):
+        vehicles = [
+            {
+                "jid": self._jid("721", "51126", "2157", "2225", "111"),
+                "line": "721",
+                "direction": "Walldorf, Sambugaweg",
+                "lat": 49.303433,
+                "lon": 8.647668,
+                "delay": None,
+                "source": "rmv",
+            },
+            {
+                "jid": self._jid("721", "51126", "2157", "2225", "222"),
+                "line": "721",
+                "direction": "Walldorf Sambugaweg",
+                "lat": 49.324549,
+                "lon": 8.645043,
+                "delay": 10,
+                "source": "bw",
+            },
+        ]
+        out = sse_handler._dedup_vehicles(vehicles)
+        assert len(out) == 1
+        assert out[0]["source"] == "bw"
+        assert out[0]["delay"] == 10
+
+    def test_same_trip_without_source_still_merges(self):
+        vehicles = [
+            {
+                "jid": self._jid("721", "51126", "2157", "2225", "111"),
+                "line": "721",
+                "lat": 49.3,
+                "lon": 8.6,
+            },
+            {
+                "jid": self._jid("721", "51126", "2157", "2225", "222"),
+                "line": "721",
+                "lat": 49.4,
+                "lon": 8.6,
+            },
+        ]
+        assert len(sse_handler._dedup_vehicles(vehicles)) == 1
+
+    def test_same_trip_keeps_first_when_both_live_or_both_dry(self):
+        live_a = {
+            "jid": self._jid("721", "51126", "2157", "2225", "111"),
+            "line": "721",
+            "lat": 49.3,
+            "lon": 8.6,
+            "delay": 0,
+            "source": "bw",
+        }
+        live_b = dict(
+            live_a,
+            jid=self._jid("721", "51126", "2157", "2225", "222"),
+            lat=49.4,
+            delay=5,
+            source="rmv",
+        )
+        assert sse_handler._dedup_vehicles([live_a, live_b])[0]["source"] == "bw"
+        dry_b = dict(live_b, delay=None)
+        dry_a = dict(live_a, delay=None)
+        assert sse_handler._dedup_vehicles([dry_a, dry_b])[0]["source"] == "bw"
+
+    def test_different_trip_fields_do_not_merge(self):
+        a = {
+            "jid": self._jid("721", "51126", "2157", "2225"),
+            "line": "721",
+            "lat": 49.3,
+            "lon": 8.6,
+        }
+        b = {
+            "jid": self._jid("721", "51126", "2257", "2325"),
+            "line": "721",
+            "lat": 49.4,
+            "lon": 8.6,
+        }
+        c = {
+            "jid": self._jid("721", "51127", "2157", "2225"),
+            "line": "721",
+            "lat": 49.5,
+            "lon": 8.6,
+        }
+        assert len(sse_handler._dedup_vehicles([a, b, c])) == 3
+
+
+class TestFeedHealth:
+    @pytest.fixture(autouse=True)
+    def _clear(self):
+        sse_handler._feed_health.clear()
+        yield
+        sse_handler._feed_health.clear()
+
+    def test_planrt_timestamp_parsing(self):
+        assert sse_handler._planrt_timestamp({}) is None
+        assert sse_handler._planrt_timestamp({"planrtTS": "bad"}) is None
+        assert sse_handler._planrt_timestamp({"planrtTS": 0}) is None
+        assert sse_handler._planrt_timestamp({"planrtTS": "123"}) == 123
+        assert sse_handler._planrt_timestamp({"planrtTS": 456}) == 456
+
+    def test_record_health_statuses(self, monkeypatch):
+        monkeypatch.setattr(sse_handler.time, "time", lambda: 10_000.0)
+        source = {"id": "bw", "label": "BW"}
+
+        sse_handler._record_feed_health(source, {"planrtTS": 9_900}, [{"delay": 0}])
+        assert sse_handler._feed_health["bw"]["status"] == "ok"
+
+        sse_handler._record_feed_health(source, {"planrtTS": 1}, [{"delay": None}])
+        assert sse_handler._feed_health["bw"]["status"] == "stale"
+
+        sse_handler._record_feed_health(source, {"planrtTS": 9_900}, [{"delay": None}])
+        assert sse_handler._feed_health["bw"]["status"] == "ok"
+
+        sse_handler._record_feed_health(source, {"planrtTS": 9_900}, [])
+        assert sse_handler._feed_health["bw"]["status"] == "ok"
+
+        sse_handler._record_feed_health(source, {}, [{"delay": None}])
+        assert sse_handler._feed_health["bw"]["status"] == "no_live"
+
+        sse_handler._record_feed_health(source, {}, [])
+        assert sse_handler._feed_health["bw"]["status"] == "unknown"
+
+        sse_handler._record_feed_health({"endpoint": "https://x"}, {}, [])
+        assert "https://x" not in sse_handler._feed_health
+
+    def test_record_feed_error_preserves_last_realtime(self, monkeypatch):
+        monkeypatch.setattr(sse_handler.time, "time", lambda: 10_000.0)
+        source = {"id": "bw", "label": "BW"}
+        sse_handler._record_feed_health(source, {"planrtTS": 9_900}, [{"delay": 0}])
+        sse_handler._record_feed_error(source)
+        obs = sse_handler._feed_health["bw"]
+        assert obs["status"] == "error"
+        assert obs["last_realtime"] == 9_900
+        assert obs["checked_at"] == 10_000.0
+        assert obs["vehicles"] == 0
+        assert obs["live_vehicles"] == 0
+        sse_handler._record_feed_error({"endpoint": "https://x"})
+        assert "https://x" not in sse_handler._feed_health
+
+    def test_snapshot_uses_config_order_and_labels(self, monkeypatch):
+        monkeypatch.setattr(
+            busradar_config,
+            "bus_sources",
+            lambda: [
+                {"id": "bw", "label": "BW"},
+                {"id": "rmv", "label": "RMV"},
+            ],
+        )
+        sse_handler._feed_health["bw"] = {
+            "status": "stale",
+            "last_realtime": 100,
+            "checked_at": 200,
+            "vehicles": 5,
+            "live_vehicles": 0,
+        }
+        snap = sse_handler.feed_health_snapshot()
+        assert [item["id"] for item in snap] == ["bw", "rmv"]
+        assert snap[0]["status"] == "stale"
+        assert snap[0]["label"] == "BW"
+        assert snap[1] == {
+            "id": "rmv",
+            "label": "RMV",
+            "status": "unknown",
+            "lastRealtime": None,
+            "checkedAt": None,
+            "vehicles": 0,
+            "liveVehicles": 0,
+        }
+
+
+class TestTrainFetch:
+    @pytest.fixture(autouse=True)
+    def _clear(self):
+        from caches import _inflight_trains, _train_cache
+
+        _train_cache.clear()
+        _inflight_trains.clear()
+        yield
+        _train_cache.clear()
+        _inflight_trains.clear()
+
+    def _configure(self, monkeypatch, *, with_train=True):
+        sources = [
+            {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+        ]
+        if with_train:
+            sources.append(
+                {
+                    "id": "trains",
+                    "role": "trains",
+                    "endpoint": "https://trains.example/m",
+                    "aid": "T",
+                    "products": {"rail": 31},
+                }
+            )
+        monkeypatch.setenv("BUSRADAR_HAFAS_SOURCES", json.dumps(sources))
+        busradar_config.reset()
+
+    def test_train_request_uses_rail_filter(self):
+        request = sse_handler._train_request(
+            {"id": "trains", "products": {"rail": [1, 2, 4]}}, 8000000, 49000000, 5000
+        )
+        assert request["jnyFltrL"][0]["value"] == "7"
+        assert request["trainPosMode"] == "CALC"
+        assert request["maxJny"] == 1000
+
+    @pytest.mark.asyncio
+    async def test_no_train_source_returns_not_configured(self, monkeypatch):
+        self._configure(monkeypatch, with_train=False)
+        out = await sse_handler._fetch_trains_for_viewport(None, (49.0, 8.0, 49.5, 9.0))
+        assert out == {"error": "not_configured"}
+
+    @pytest.mark.asyncio
+    async def test_fetch_tags_dedups_and_caches(self, monkeypatch):
+        self._configure(monkeypatch)
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append((method, source["id"], req))
+            return {
+                "jnyL": [
+                    {"jid": "T1", "line": "RE1", "lat": 49.0, "lon": 8.0},
+                    {"jid": "T1", "line": "RE1", "lat": 49.1, "lon": 8.1},
+                    {"jid": "T2", "line": "RB2", "lat": 49.2, "lon": 8.2},
+                    {"line": "RE3", "lat": 49.3, "lon": 8.3},
+                ]
+            }
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_trains_for_viewport(None, (49.0, 8.0, 49.5, 9.0))
+        assert [t.get("jid") for t in out["trains"]] == ["T1", "T2", None]
+        assert all(t["source"] == "trains" for t in out["trains"])
+        assert calls[0][0] == "JourneyGeoPos"
+        assert calls[0][1] == "trains"
+        # Cache: a second call within the TTL must not hit HAFAS again.
+        await sse_handler._fetch_trains_for_viewport(None, (49.0, 8.0, 49.5, 9.0))
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_fetch_error_is_propagated(self, monkeypatch):
+        self._configure(monkeypatch)
+
+        async def fake(app, method, req, source=None):
+            return {"error": "upstream_error"}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_trains_for_viewport(None, (49.0, 8.0, 49.5, 9.0))
+        assert out == {"error": "upstream_error"}
+
+
+class TestMultiSourceViewport:
+    @pytest.fixture(autouse=True)
+    def _clear(self):
+        _inflight.clear()
+        yield
+        _inflight.clear()
+
+    def _configure(self, monkeypatch, sources):
+        monkeypatch.setenv("BUSRADAR_HAFAS_SOURCES", json.dumps(sources))
+        busradar_config.reset()
+
+    def _sources(self):
+        return [
+            {
+                "id": "bw",
+                "endpoint": "https://bw.example/m",
+                "aid": "B",
+                "client": {"type": "AND", "id": "DB-REGIO"},
+                "products": {"bus": 32},
+                "bbox": [49.0, 7.0, 50.5, 9.0],
+            },
+            {
+                "id": "rmv",
+                "endpoint": "https://rmv.example/m",
+                "aid": "R",
+                "client": {"type": "WEB", "id": "RMV"},
+                "ext": "RMV.1",
+                "ver": "1.18",
+                "products": {"bus": [64, 128]},
+                "bbox": [49.4, 7.4, 50.2, 8.6],
+                "report_only": False,
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_merges_tags_dedups_and_uses_source_requests(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append((source["id"], req))
+            if source["id"] == "bw":
+                return {
+                    "jnyL": [
+                        {
+                            "jid": "A",
+                            "line": "1",
+                            "lineFull": "Bus 1",
+                            "direction": "X",
+                            "lat": 49.5,
+                            "lon": 8.0,
+                        },
+                        {
+                            "jid": "B",
+                            "line": "2",
+                            "lineFull": "Bus 2",
+                            "direction": "Y",
+                            "lat": 49.6,
+                            "lon": 8.1,
+                        },
+                    ]
+                }
+            return {
+                "jnyL": [
+                    {
+                        "jid": "C",
+                        "line": "1",
+                        "lineFull": "Bus 1",
+                        "direction": "X",
+                        "lat": 49.5001,
+                        "lon": 8.0001,
+                    },
+                    {
+                        "jid": "D",
+                        "line": "3",
+                        "lineFull": "Bus 3",
+                        "direction": "Z",
+                        "lat": 49.7,
+                        "lon": 8.2,
+                    },
+                ]
+            }
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(None, (49.5, 7.5, 50.0, 8.5), "CALC")
+        assert [v["jid"] for v in out["vehicles"]] == ["A", "B", "D"]
+        assert [v["source"] for v in out["vehicles"]] == ["bw", "bw", "rmv"]
+        requests = dict(calls)
+        assert requests["bw"]["jnyFltrL"][0]["value"] == "32"
+        assert requests["bw"]["trainPosMode"] == "CALC"
+        assert requests["rmv"]["jnyFltrL"][0]["value"] == "192"
+        assert requests["rmv"]["trainPosMode"] == "CALC"
+
+    @pytest.mark.asyncio
+    async def test_enabled_sources_limit_the_fetch(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append(source["id"])
+            return {"jnyL": [{"jid": source["id"], "line": "1", "direction": "X"}]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(
+            None, (49.5, 7.5, 50.0, 8.5), "CALC", ("rmv",)
+        )
+        assert calls == ["rmv"]
+        assert [v["source"] for v in out["vehicles"]] == ["rmv"]
+
+    @pytest.mark.asyncio
+    async def test_empty_enabled_sources_returns_empty_without_fetch(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+
+        async def fake(app, method, req, source=None):
+            raise AssertionError("must not fetch")
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_vehicles_for_viewport(
+            None, (49.5, 7.5, 50.0, 8.5), "CALC", ()
+        )
+        assert out["vehicles"] == []
+
+    @pytest.mark.asyncio
+    async def test_id_less_source_stays_enabled_when_filtering(self, monkeypatch):
+        self._configure(
+            monkeypatch,
+            [
+                {
+                    "id": "bw",
+                    "endpoint": "https://bw.example/m",
+                    "aid": "B",
+                    "bbox": [49.0, 7.0, 50.5, 9.0],
+                },
+                {
+                    "endpoint": "https://noid.example/m",
+                    "aid": "N",
+                    "bbox": [49.0, 7.0, 50.5, 9.0],
+                },
+            ],
+        )
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append(source.get("id") or source.get("endpoint"))
+            return {"jnyL": [{"jid": "X", "line": "1", "direction": "X"}]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(
+            None, (49.5, 7.5, 50.0, 8.5), "CALC", ("rmv",)
+        )
+        assert calls == ["https://noid.example/m"]
+        assert out["vehicles"][0]["source"] == ""
+
+    @pytest.mark.asyncio
+    async def test_report_only_skips_calc_only_sources(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+        requests = {}
+
+        async def fake(app, method, req, source=None):
+            calls.append(source["id"])
+            requests[source["id"]] = req
+            return {
+                "jnyL": [
+                    {
+                        "jid": source["id"],
+                        "line": source["id"],
+                        "direction": "X",
+                        "lat": 49.5,
+                        "lon": 8.0,
+                    }
+                ]
+            }
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(
+            None, (49.5, 7.5, 50.0, 8.5), "REPORT_ONLY"
+        )
+        assert calls == ["bw"]
+        assert requests["bw"]["trainPosMode"] == "CALC_REPORT"
+        assert [v["source"] for v in out["vehicles"]] == ["bw"]
+
+    @pytest.mark.asyncio
+    async def test_one_source_failure_keeps_other_source(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+
+        async def fake(app, method, req, source=None):
+            if source["id"] == "rmv":
+                return {"error": "upstream_error"}
+            return {"jnyL": [{"jid": "A", "line": "1", "direction": "X"}]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(None, (49.5, 7.5, 50.0, 8.5), "CALC")
+        assert [v["jid"] for v in out["vehicles"]] == ["A"]
+        assert "error" not in out
+
+    @pytest.mark.asyncio
+    async def test_all_sources_failing_returns_error(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+
+        async def fake(app, method, req, source=None):
+            return {"error": f"down-{source['id']}"}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_vehicles_for_viewport(None, (49.5, 7.5, 50.0, 8.5), "CALC")
+        assert out == {"error": "down-bw"}
+
+    @pytest.mark.asyncio
+    async def test_empty_source_id_tagged_as_empty(self, monkeypatch):
+        self._configure(
+            monkeypatch,
+            [
+                {
+                    "id": "bw",
+                    "endpoint": "https://bw.example/m",
+                    "aid": "B",
+                    "bbox": [49.0, 7.0, 50.5, 9.0],
+                },
+                {
+                    "id": "",
+                    "endpoint": "https://x.example/m",
+                    "aid": "X",
+                    "bbox": [49.0, 7.0, 50.5, 9.0],
+                },
+            ],
+        )
+
+        async def fake(app, method, req, source=None):
+            return {
+                "jnyL": [
+                    {
+                        "jid": source.get("endpoint"),
+                        "line": "1" if source.get("id") else "2",
+                        "direction": "X",
+                        "lat": 49.5,
+                        "lon": 8.0,
+                    }
+                ]
+            }
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(None, (49.5, 7.5, 50.0, 8.5), "CALC")
+        assert any(v["source"] == "" for v in out["vehicles"])
+
+    @pytest.mark.asyncio
+    async def test_report_only_with_only_calc_source_returns_empty(self, monkeypatch):
+        self._configure(monkeypatch, [self._sources()[1]])
+        called = []
+
+        async def fake(*args, **kwargs):
+            called.append(1)
+            return {}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_vehicles_for_viewport(
+            None, (49.5, 7.5, 50.0, 8.5), "REPORT_ONLY"
+        )
+        assert out["vehicles"] == []
+        assert not called
+
+    @pytest.mark.asyncio
+    async def test_viewport_outside_all_bboxes_returns_empty(self, monkeypatch):
+        self._configure(monkeypatch, [self._sources()[1]])
+        called = []
+
+        async def fake(*args, **kwargs):
+            called.append(1)
+            return {}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_vehicles_for_viewport(None, (52.0, 8.0, 52.5, 9.0), "CALC")
+        assert out["vehicles"] == []
+        assert not called
+
+    @pytest.mark.asyncio
+    async def test_no_configured_sources_returns_not_configured(self, monkeypatch):
+        self._configure(monkeypatch, [])
+        out = await sse_handler._fetch_vehicles_for_viewport(None, (49.0, 8.0, 49.5, 9.0), "CALC")
+        assert out == {"error": "not_configured"}
+
+
+class TestMultiSourceSelection:
+    @pytest.fixture(autouse=True)
+    def _clear(self):
+        from caches import (
+            _inflight_journey,
+            _inflight_stationboard,
+            _journey_cache,
+            _stationboard_cache,
+        )
+
+        _journey_cache.clear()
+        _stationboard_cache.clear()
+        _inflight_journey.clear()
+        _inflight_stationboard.clear()
+        yield
+        _journey_cache.clear()
+        _stationboard_cache.clear()
+        _inflight_journey.clear()
+        _inflight_stationboard.clear()
+
+    def _configure(self, monkeypatch, sources):
+        monkeypatch.setenv("BUSRADAR_HAFAS_SOURCES", json.dumps(sources))
+        busradar_config.reset()
+
+    def _sources(self):
+        return [
+            {
+                "id": "bw",
+                "endpoint": "https://bw.example/m",
+                "aid": "B",
+                "bbox": [47.5, 7.5, 49.65, 10.1],
+                "products": {"bus": 32},
+            },
+            {
+                "id": "rmv",
+                "endpoint": "https://rmv.example/m",
+                "aid": "R",
+                "bbox": [49.3, 7.5, 51.6, 10.0],
+                "products": {"bus": [64, 128]},
+                "report_only": False,
+            },
+        ]
+
+    def test_lid_coords(self):
+        lid = "A=1@O=Frankfurt@X=8627883@Y=50113469@U=80@L=3000129@"
+        assert sse_handler._lid_coords(lid) == (50.113469, 8.627883)
+        assert sse_handler._lid_coords("A=1@O=Frankfurt@Y=50113469@") is None
+        assert sse_handler._lid_coords("A=1@O=Frankfurt@X=8627883@") is None
+        assert sse_handler._lid_coords("A=1@L=3000129@") is None
+        assert sse_handler._lid_coords("A=1@X=8@Y=100000000@") is None
+        assert sse_handler._lid_coords("A=1@X=200000000@Y=50@") is None
+
+    def test_sources_for_lid_routes_and_falls_back(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        fh = "A=1@O=Frankfurt@X=8627883@Y=50113469@L=3000129@"
+        assert [s["id"] for s in sse_handler._sources_for_lid(fh)] == ["rmv"]
+        hd = "A=1@O=Heidelberg@X=8680000@Y=49410000@L=1@"
+        assert [s["id"] for s in sse_handler._sources_for_lid(hd)] == ["bw", "rmv"]
+        assert [s["id"] for s in sse_handler._sources_for_lid("A=1@L=1@")] == ["bw", "rmv"]
+        # Coordinates outside every bbox fall back to all configured sources.
+        assert [s["id"] for s in sse_handler._sources_for_lid("A=1@X=12000000@Y=48000000@")] == [
+            "bw",
+            "rmv",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_journey_tries_sources_until_success(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append(source["id"])
+            if source["id"] == "bw":
+                return {"error": "upstream_error"}
+            return {"journey": {"jid": "J"}}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_journey_for_subscriber(None, "J1")
+        assert out == {"journey": {"jid": "J"}}
+        assert calls == ["bw", "rmv"]
+
+    @pytest.mark.asyncio
+    async def test_journey_all_sources_failing_returns_last_error(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append(source["id"])
+            return {"error": f"down-{source['id']}"}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_journey_for_subscriber(None, "J2")
+        assert out == {"error": "down-rmv"}
+        assert calls == ["bw", "rmv"]
+
+    @pytest.mark.asyncio
+    async def test_stationboard_uses_lid_coordinates(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append((source["id"], req["jnyFltrL"][0]["value"]))
+            return {"jnyL": [{"x": 1}]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        lid = "A=1@O=Frankfurt@X=8627883@Y=50113469@L=3000129@"
+        out = await sse_handler._fetch_stationboard_for_subscriber(None, lid)
+        assert out == {"jnyL": [{"x": 1}]}
+        assert calls == [("rmv", "192")]
+
+    @pytest.mark.asyncio
+    async def test_stationboard_nonempty_wins_after_empty(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append(source["id"])
+            if source["id"] == "bw":
+                return {"jnyL": []}
+            return {"jnyL": [{"x": 1}]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_stationboard_for_subscriber(None, "A=1@L=1@")
+        assert out == {"jnyL": [{"x": 1}]}
+        assert calls == ["bw", "rmv"]
+
+    @pytest.mark.asyncio
+    async def test_stationboard_all_empty_returns_first(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append(source["id"])
+            return {"jnyL": [], "source": source["id"]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_stationboard_for_subscriber(None, "A=1@L=2@")
+        assert out["source"] == "bw"
+        assert calls == ["bw", "rmv"]
+
+    @pytest.mark.asyncio
+    async def test_stationboard_all_errors_returns_last(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append(source["id"])
+            return {"error": f"down-{source['id']}"}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        out = await sse_handler._fetch_stationboard_for_subscriber(None, "A=1@L=3@")
+        assert out == {"error": "down-rmv"}
+        assert calls == ["bw", "rmv"]
 
 
 # === _fetch_vehicles_for_viewport defensive fut/inflight arcs ===

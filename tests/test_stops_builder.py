@@ -10,8 +10,12 @@ import pytest
 import stops_builder
 from stops_builder import (
     HAFAS_CONCURRENCY,
+    _built_at_after_rebuild,
     _dist_m,
+    _grid_points,
     _parse_stop,
+    _source_id,
+    _stops_content_hash,
     build_stops_cache,
     load_stops_cache,
 )
@@ -299,6 +303,59 @@ def _resp(json_body):
     return r
 
 
+class TestParseStopLoose:
+    def test_source_stop_without_gid(self):
+        loc = {
+            "name": "RMV Stop",
+            "lid": "A=1@L=2@",
+            "extId": "2",
+            "type": "S",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": None,
+        }
+        stop = _parse_stop(loc, require_physical=False)
+        assert stop is not None
+        assert stop["platform"] == ""
+
+    def test_source_stop_wrong_type_rejected(self):
+        loc = {
+            "name": "POI",
+            "lid": "A=1@L=2@",
+            "extId": "2",
+            "type": "P",
+            "crd": {"x": 8000000, "y": 49000000},
+        }
+        assert _parse_stop(loc, require_physical=False) is None
+
+    def test_strict_mode_null_gid_rejected(self):
+        loc = {
+            "name": "No gid",
+            "lid": "A=1@L=2@",
+            "extId": "2",
+            "type": "S",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": None,
+        }
+        assert _parse_stop(loc) is None
+
+
+class TestGridPoints:
+    def test_source_id_fallback(self):
+        assert _source_id({"id": "bw", "endpoint": "https://x"}) == "bw"
+        assert _source_id({"endpoint": "https://x"}) == "https://x"
+        assert _source_id({}) == ""
+
+    def test_small_bbox(self):
+        points = _grid_points((49.0, 8.0, 49.1, 8.1), 10)
+        assert len(points) == 4
+        assert points[0] == (49.0, 8.0)
+
+    def test_oversized_bbox_is_coarsened(self, monkeypatch):
+        monkeypatch.setattr(stops_builder, "MAX_EXTRA_GRID_POINTS", 4)
+        points = _grid_points((49.0, 8.0, 50.0, 9.0), 10)
+        assert 0 < len(points) <= 4
+
+
 class TestHafasCall:
     @pytest.mark.asyncio
     async def test_success_returns_res(self):
@@ -345,6 +402,25 @@ class TestHafasCall:
         client = AsyncMock()
         assert await stops_builder._hafas_call(client, "LocGeoPos", {}) is None
         client.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_explicit_source_uses_its_envelope(self):
+        client = AsyncMock()
+        client.post.return_value = _resp(
+            {"err": "OK", "svcResL": [{"err": "OK", "res": {"locL": [1]}}]}
+        )
+        source = {
+            "id": "rmv",
+            "endpoint": "https://rmv.example/m",
+            "aid": "R",
+            "client": {"type": "WEB", "id": "RMV", "name": "webapp"},
+            "ver": "1.18",
+        }
+        out = await stops_builder._hafas_call(client, "LocGeoPos", {}, source=source)
+        assert out == {"locL": [1]}
+        sent = client.post.call_args
+        assert sent.args[0] == "https://rmv.example/m"
+        assert sent.kwargs["json"]["auth"]["aid"] == "R"
 
 
 class TestFetchStopsInRadius:
@@ -457,6 +533,50 @@ class TestIsStaleExceptionPaths:
     def test_bad_built_at_is_stale(self, monkeypatch):
         # cached dict with an unparseable built_at → fromisoformat raises → stale.
         assert stops_builder.is_stops_cache_stale({"built_at": "not-a-date"}) is True
+
+    def test_fresh_checked_at_is_not_stale_even_with_old_built_at(self, monkeypatch):
+        fake_now = datetime(2026, 5, 23, 10, 0, 0)
+        monkeypatch.setattr(
+            stops_builder,
+            "datetime",
+            type(
+                "FakeDT",
+                (),
+                {
+                    "now": staticmethod(lambda: fake_now),
+                    "fromisoformat": datetime.fromisoformat,
+                },
+            ),
+        )
+        cached = {
+            "stops": [],
+            "built_at": "2026-05-20T03:00:00",
+            "checked_at": "2026-05-23T04:00:00",
+        }
+        assert stops_builder.is_stops_cache_stale(cached) is False
+
+
+class TestCacheVersioning:
+    def test_content_hash_ignores_order_and_detects_changes(self):
+        stops = [{"extId": "1", "name": "A"}, {"extId": "2", "name": "B"}]
+        assert _stops_content_hash(stops) == _stops_content_hash(list(reversed(stops)))
+        assert _stops_content_hash(stops) != _stops_content_hash([stops[0]])
+
+    def test_built_at_kept_only_when_content_matches(self):
+        stops = [{"extId": "1", "name": "A"}]
+        h = _stops_content_hash(stops)
+        assert _built_at_after_rebuild({"built_at": "old", "content_hash": h}, h, "now") == "old"
+        # Legacy cache without content_hash: fingerprint derived from stops.
+        assert _built_at_after_rebuild({"built_at": "old", "stops": stops}, h, "now") == "old"
+        assert _built_at_after_rebuild(None, h, "now") == "now"
+        assert _built_at_after_rebuild({"built_at": "old", "content_hash": "other"}, h, "now") == (
+            "now"
+        )
+        assert _built_at_after_rebuild({"content_hash": h}, h, "now") == "now"
+        assert _built_at_after_rebuild({"built_at": "", "content_hash": h}, h, "now") == "now"
+        assert _built_at_after_rebuild({"built_at": "old", "stops": "not-list"}, h, "now") == (
+            "now"
+        )
 
 
 class TestScheduleDailyRebuild:
@@ -724,6 +844,219 @@ class TestBuildStopsCacheSuccess:
         result = await stops_builder.build_stops_cache()
         assert result is not None
         assert result["count"] == 1  # dedup + junk-skip → one stop
+
+
+class TestBuildStopsCacheBuiltAt:
+    def _setup(self, tmp_path, monkeypatch):
+        cache_file = tmp_path / "stops_cache.json"
+        monkeypatch.setattr(stops_builder, "CACHE_FILE", cache_file)
+        monkeypatch.setattr(stops_builder, "GRID_LAT_MIN", 49.0)
+        monkeypatch.setattr(stops_builder, "GRID_LAT_MAX", 49.0)
+        monkeypatch.setattr(stops_builder, "GRID_LON_MIN", 8.0)
+        monkeypatch.setattr(stops_builder, "GRID_LON_MAX", 8.0)
+        grid_loc = {
+            "name": "Grid Stop",
+            "lid": "A=1@L=100@",
+            "extId": "100",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": ["b×de:100"],
+        }
+
+        async def fake_call(client, method, req):
+            if method == "LocGeoPos":
+                return {"locL": [grid_loc]}
+            return {"common": {"locL": [], "prodL": []}, "jnyL": []}
+
+        monkeypatch.setattr(stops_builder, "_hafas_call", fake_call)
+        fixed_now = datetime(2026, 12, 18, 3, 0, 0)
+        monkeypatch.setattr(
+            stops_builder,
+            "datetime",
+            type(
+                "FakeDT",
+                (),
+                {
+                    "now": staticmethod(lambda: fixed_now),
+                    "fromisoformat": datetime.fromisoformat,
+                },
+            ),
+        )
+        return cache_file
+
+    @pytest.mark.asyncio
+    async def test_same_stops_preserve_built_at(self, tmp_path, monkeypatch):
+        cache_file = self._setup(tmp_path, monkeypatch)
+        first = await build_stops_cache()
+        assert first is not None
+        legacy = json.loads(cache_file.read_text())
+        legacy.pop("content_hash")
+        legacy["built_at"] = "2026-01-01T03:00:00"
+        legacy["checked_at"] = "2026-01-01T03:00:00"
+        cache_file.write_text(json.dumps(legacy))
+
+        second = await build_stops_cache()
+        assert second is not None
+        assert second["built_at"] == "2026-01-01T03:00:00"
+        assert second["checked_at"] == "2026-12-18T03:00:00"
+        assert second["content_hash"] == first["content_hash"]
+
+    @pytest.mark.asyncio
+    async def test_changed_stops_update_built_at(self, tmp_path, monkeypatch):
+        cache_file = self._setup(tmp_path, monkeypatch)
+        first = await build_stops_cache()
+        assert first is not None
+        previous = json.loads(cache_file.read_text())
+        previous.pop("content_hash", None)
+        previous["built_at"] = "2026-01-01T03:00:00"
+        previous["stops"][0]["name"] = "Changed Stop"
+        previous_hash = _stops_content_hash(previous["stops"])
+        cache_file.write_text(json.dumps(previous))
+
+        second = await build_stops_cache()
+        assert second is not None
+        assert second["built_at"] == "2026-12-18T03:00:00"
+        assert second["content_hash"] != previous_hash
+        assert second["content_hash"] == first["content_hash"]
+
+
+class TestMultiSourceBuild:
+    def _config(self, monkeypatch, sources):
+        monkeypatch.setenv("BUSRADAR_HAFAS_SOURCES", json.dumps(sources))
+        import busradar_config
+
+        busradar_config.reset()
+
+    def _patch_grid(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(stops_builder, "CACHE_FILE", tmp_path / "stops_cache.json")
+        monkeypatch.setattr(stops_builder, "GRID_LAT_MIN", 49.0)
+        monkeypatch.setattr(stops_builder, "GRID_LAT_MAX", 49.0)
+        monkeypatch.setattr(stops_builder, "GRID_LON_MIN", 8.0)
+        monkeypatch.setattr(stops_builder, "GRID_LON_MAX", 8.0)
+
+    async def _fake_discover(self, client, lid, source=None):
+        return []
+
+    async def _fake_redundant(self, client, sem, all_stops):
+        return set()
+
+    @pytest.mark.asyncio
+    async def test_extra_source_merged_and_deduplicated(self, tmp_path, monkeypatch):
+        self._patch_grid(tmp_path, monkeypatch)
+        self._config(
+            monkeypatch,
+            [
+                {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+                {
+                    "id": "rmv",
+                    "endpoint": "https://rmv.example/m",
+                    "aid": "R",
+                    "bbox": [49.0, 8.0, 49.1, 8.1],
+                },
+            ],
+        )
+        primary = {
+            "name": "Primary",
+            "lid": "A=1@L=1@",
+            "extId": "1",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": ["b×1"],
+        }
+        extra = {
+            "name": "Extra",
+            "lid": "A=1@L=2@",
+            "extId": "2",
+            "type": "S",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": None,
+        }
+
+        async def fake_fetch(client, lat, lon, radius, source=None):
+            if source is None:
+                return [primary]
+            return [extra, {"crd": {"x": 0, "y": 0}, "gidL": []}]
+
+        monkeypatch.setattr(stops_builder, "_fetch_stops_in_radius", fake_fetch)
+        monkeypatch.setattr(stops_builder, "_discover_platforms", self._fake_discover)
+        monkeypatch.setattr(stops_builder, "_find_redundant_stops_parallel", self._fake_redundant)
+        result = await build_stops_cache()
+        assert result is not None
+        assert result["count"] == 2
+        by_ext = {s["extId"]: s for s in result["stops"]}
+        assert by_ext["1"]["source"] == "bw"
+        assert by_ext["2"]["source"] == "rmv"
+
+    @pytest.mark.asyncio
+    async def test_extra_source_errors_do_not_discard_primary(self, tmp_path, monkeypatch):
+        self._patch_grid(tmp_path, monkeypatch)
+        self._config(
+            monkeypatch,
+            [
+                {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+                {
+                    "id": "rmv",
+                    "endpoint": "https://rmv.example/m",
+                    "aid": "R",
+                    "bbox": [49.0, 8.0, 49.1, 8.1],
+                },
+            ],
+        )
+        primary = {
+            "name": "Primary",
+            "lid": "A=1@L=1@",
+            "extId": "1",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": ["b×1"],
+        }
+
+        async def fake_fetch(client, lat, lon, radius, source=None):
+            if source is not None:
+                raise RuntimeError("extra down")
+            return [primary]
+
+        monkeypatch.setattr(stops_builder, "_fetch_stops_in_radius", fake_fetch)
+        monkeypatch.setattr(stops_builder, "_discover_platforms", self._fake_discover)
+        monkeypatch.setattr(stops_builder, "_find_redundant_stops_parallel", self._fake_redundant)
+        result = await build_stops_cache()
+        assert result is not None
+        assert result["count"] == 1
+        assert result["stops"][0]["source"] == "bw"
+
+    @pytest.mark.asyncio
+    async def test_extra_source_without_bbox_is_skipped(self, tmp_path, monkeypatch):
+        self._patch_grid(tmp_path, monkeypatch)
+        self._config(
+            monkeypatch,
+            [
+                {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+                {"id": "rmv", "endpoint": "https://rmv.example/m", "aid": "R"},
+                {
+                    "id": "trains",
+                    "role": "trains",
+                    "endpoint": "https://trains.example/m",
+                    "aid": "T",
+                    "bbox": [49.0, 8.0, 49.1, 8.1],
+                },
+            ],
+        )
+        primary = {
+            "name": "Primary",
+            "lid": "A=1@L=1@",
+            "extId": "1",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": ["b×1"],
+        }
+        calls = []
+
+        async def fake_fetch(client, lat, lon, radius, source=None):
+            calls.append(source)
+            return [primary] if source is None else []
+
+        monkeypatch.setattr(stops_builder, "_fetch_stops_in_radius", fake_fetch)
+        monkeypatch.setattr(stops_builder, "_discover_platforms", self._fake_discover)
+        monkeypatch.setattr(stops_builder, "_find_redundant_stops_parallel", self._fake_redundant)
+        result = await build_stops_cache()
+        assert result is not None
+        assert calls == [None]
 
 
 class TestFindRedundantParallel:

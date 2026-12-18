@@ -59,6 +59,7 @@ const statusMock = {
   showPersistentError: vi.fn(),
   clearPersistentError: vi.fn(),
   announce: vi.fn(),
+  updateFeedWarning: vi.fn(),
   formatStatusText: vi.fn(() => 'status'),
 };
 vi.mock('../../static/status.js', () => statusMock);
@@ -144,7 +145,9 @@ beforeEach(() => {
   state._lastConnectedClients = undefined;
   state._appVersion = null;
   state._versionUpdateBannerShown = false;
-  settings.current = { posMode: 'CALC', showLocation: false };
+  settings.current = { posMode: 'CALC', showLocation: false, disabledProviders: [] };
+  settings.providers = [];
+  settings.feedHealth = {};
   delete window.__busradarVerbose;
   window.fetch = vi.fn(() => Promise.resolve({ status: 200 }));
 });
@@ -201,6 +204,25 @@ describe('_handleVehiclesPayload — server time', () => {
   it('appVersion carried on a vehicles frame is recorded', () => {
     feed({ vehicles: [], appVersion: 'v9.9.9' });
     expect(state._appVersion).toBe('v9.9.9');
+  });
+});
+
+describe('_handleVehiclesPayload — feed health warning', () => {
+  it('updates feed health and publishes the general warning', () => {
+    settings.providers = [{ id: 'bw', label: 'Baden-Württemberg' }];
+    feed({
+      vehicles: [],
+      serverTime: '120000',
+      feeds: [{ id: 'bw', label: 'Baden-Württemberg', status: 'stale' }],
+    });
+    expect(settings.feedHealth.bw.status).toBe('stale');
+    expect(statusMock.updateFeedWarning).toHaveBeenCalledWith(['Baden-Württemberg']);
+  });
+
+  it('omits feed updates for older payloads without a feeds array', () => {
+    feed({ vehicles: [], serverTime: '120000' });
+    expect(statusMock.updateFeedWarning).toHaveBeenCalledWith([]);
+    expect(settings.feedHealth).toEqual({});
   });
 });
 

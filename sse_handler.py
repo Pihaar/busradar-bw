@@ -1,5 +1,5 @@
 """
-Busradar BW — SSE stream handler + sidecar POST endpoints.
+Busradar DE — SSE stream handler + sidecar POST endpoints.
 
 Owns:
 * The `event_generator` async generator that powers `/api/stream/`.
@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import random
+import re
 import secrets
 import time
 from collections.abc import AsyncGenerator, Awaitable
@@ -40,6 +41,7 @@ from pydantic import (
     field_validator,
 )
 
+import busradar_config
 import fanout
 import steig
 from audit import _audit
@@ -52,10 +54,13 @@ from caches import (
     _inflight_follow_geopos,
     _inflight_journey,
     _inflight_stationboard,
+    _inflight_trains,
     _journey_cache,
     _journey_cache_lock,
     _stationboard_cache,
     _stationboard_cache_lock,
+    _train_cache,
+    _train_cache_lock,
     cached_singleflight,
 )
 from hafas import (
@@ -101,6 +106,8 @@ SSE_PROTOCOL_VERSION = "1"
 SSE_KEEPALIVE_MIN = 12.0
 SSE_KEEPALIVE_MAX = 18.0
 SSE_BODY_LIMIT = 1024  # POST viewport / select payloads stay small
+TRAIN_TRACKING_MAX_SECONDS = 30 * 60
+_TRAIN_CACHE_TTL = 9.5
 # Backpressure: if a single yield batch to the client takes longer than this,
 # count a slow-consumer drop. The threshold is intentionally generous because
 # the wall-clock measurement conflates client TCP backpressure with event-loop
@@ -133,6 +140,21 @@ class ViewportPayload(BaseModel):
     neLat: float = Field(ge=-90.0, le=90.0)
     neLon: float = Field(ge=-180.0, le=180.0)
     posMode: str = Field(default="CALC", pattern="^(CALC|REPORT_ONLY)$")
+    # None = all configured bus sources (legacy clients). [] = all disabled.
+    sources: list[str] | None = Field(default=None, max_length=32)
+
+    @field_validator("sources")
+    @classmethod
+    def _clean_sources(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        cleaned: list[str] = []
+        for item in v:
+            if not isinstance(item, str) or not item or len(item) > 200:
+                raise ValueError("invalid source id")
+            if item not in cleaned:
+                cleaned.append(item)
+        return cleaned
 
     @field_validator("neLat")
     @classmethod
@@ -175,15 +197,334 @@ def _format_keepalive() -> str:
     return ": keepalive\n\n"
 
 
+_DEDUP_DISTANCE_M = 75.0
+
+
+def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    dlat = (lat2 - lat1) * 111_000
+    dlon = (lon2 - lon1) * 111_000 * math.cos(math.radians((lat1 + lat2) / 2))
+    return math.hypot(dlat, dlon)
+
+
+_TRIP_DATE_RE = re.compile(r"#DA#([0-9]{4,8})#")
+_TRIP_START_RE = re.compile(r"#1T#([0-9]{3,6})#")
+_TRIP_END_RE = re.compile(r"#LT#([0-9]{3,6})#")
+_TRIP_LINE_RE = re.compile(r"#ZE#([^#]+)#")
+
+
+def _trip_key(vehicle: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """Identify the scheduled trip from the JID's line/date/start/end fields.
+    Providers use different stop IDs and positions for the same trip, so this
+    key is what catches cross-source duplicates whose CALC positions diverge."""
+    jid = str(vehicle.get("jid") or "")
+    date = _TRIP_DATE_RE.search(jid)
+    start = _TRIP_START_RE.search(jid)
+    end = _TRIP_END_RE.search(jid)
+    line = str(vehicle.get("line") or "").strip().casefold()
+    if not line:
+        match = _TRIP_LINE_RE.search(jid)
+        line = match.group(1).strip().casefold() if match else ""
+    if not (line and date and start and end):
+        return None
+    return (line, date.group(1), start.group(1), end.group(1))
+
+
+def _has_live_data(vehicle: dict[str, Any]) -> bool:
+    return vehicle.get("delay") is not None
+
+
+_FEED_HEALTH_STALE_SECONDS = 10 * 60
+_feed_health: dict[str, dict[str, Any]] = {}
+
+
+def _planrt_timestamp(res: dict[str, Any]) -> int | None:
+    raw = res.get("planrtTS")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _record_feed_error(source: dict[str, Any]) -> None:
+    """Mark a provider unreachable after an upstream error. Preserve the last
+    realtime observation so the UI can still show when live data last arrived."""
+    key = str(source.get("id") or "")
+    if not key:
+        return
+    previous = _feed_health.get(key, {})
+    _feed_health[key] = {
+        "status": "error",
+        "last_realtime": previous.get("last_realtime"),
+        "checked_at": time.time(),
+        "vehicles": 0,
+        "live_vehicles": 0,
+    }
+
+
+def _record_feed_health(
+    source: dict[str, Any], res: dict[str, Any], vehicles: list[dict[str, Any]]
+) -> None:
+    """Track whether a bus provider still delivers real-time data.
+
+    planrtTS is the feed-wide realtime clock. A fresh timestamp means the
+    provider's realtime pipeline is alive even when this viewport happens to
+    contain only scheduled vehicles (or none at all); a frozen timestamp
+    indicates a feed outage.
+    """
+    key = str(source.get("id") or "")
+    if not key:
+        return
+    now = time.time()
+    planrt = _planrt_timestamp(res)
+    live = sum(1 for vehicle in vehicles if _has_live_data(vehicle))
+    if live > 0:
+        status = "ok"
+    elif planrt is not None and now - planrt > _FEED_HEALTH_STALE_SECONDS:
+        status = "stale"
+    elif planrt is not None:
+        status = "ok"
+    elif vehicles:
+        status = "no_live"
+    else:
+        status = "unknown"
+    _feed_health[key] = {
+        "status": status,
+        "last_realtime": planrt,
+        "checked_at": now,
+        "vehicles": len(vehicles),
+        "live_vehicles": live,
+    }
+
+
+def feed_health_snapshot() -> list[dict[str, Any]]:
+    """Current per-provider health for the UI and the sources endpoint."""
+    out: list[dict[str, Any]] = []
+    for src in busradar_config.bus_sources():
+        key = str(src.get("id") or "")
+        if not key:
+            continue
+        obs = _feed_health.get(key)
+        out.append(
+            {
+                "id": key,
+                "label": busradar_config.source_label(src),
+                "status": obs["status"] if obs else "unknown",
+                "lastRealtime": obs["last_realtime"] if obs else None,
+                "checkedAt": obs["checked_at"] if obs else None,
+                "vehicles": obs["vehicles"] if obs else 0,
+                "liveVehicles": obs["live_vehicles"] if obs else 0,
+            }
+        )
+    return out
+
+
+def _same_source(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    sa = str(a.get("source") or "")
+    sb = str(b.get("source") or "")
+    return bool(sa) and sa == sb
+
+
+def _dedup_vehicles(vehicles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop exact JID duplicates, identical scheduled trips from overlapping
+    sources, and near-identical positions. Trip identity uses the JID's
+    line/date/start/end fields; a vehicle with realtime data wins over one
+    without, including when two sources emit the same JID. Vehicles from the
+    same source are never merged by trip key or proximity: several buses can
+    share a line, departure time, and route in one feed (e.g. school services).
+    Source order is the configured priority."""
+    by_jid: dict[str, int] = {}
+    by_trip: dict[tuple[str, str, str, str], list[int]] = {}
+    matched_sources: dict[int, set[str]] = {}
+    merged: list[dict[str, Any]] = []
+    for vehicle in vehicles:
+        jid = vehicle.get("jid") or ""
+        if jid:
+            existing_index = by_jid.get(jid)
+            if existing_index is not None:
+                if _has_live_data(vehicle) and not _has_live_data(merged[existing_index]):
+                    merged[existing_index] = vehicle
+                continue
+        trip = _trip_key(vehicle)
+        if trip is not None:
+            candidates = by_trip.setdefault(trip, [])
+            source = str(vehicle.get("source") or "")
+            index = next(
+                (
+                    i
+                    for i in candidates
+                    if not _same_source(merged[i], vehicle)
+                    and source not in matched_sources.get(i, set())
+                ),
+                None,
+            )
+            if index is not None:
+                if _has_live_data(vehicle) and not _has_live_data(merged[index]):
+                    merged[index] = vehicle
+                if source:
+                    matched_sources.setdefault(index, set()).add(source)
+                by_jid[jid] = index
+                continue
+            candidates.append(len(merged))
+        index = len(merged)
+        merged.append(vehicle)
+        if jid:
+            by_jid[jid] = index
+
+    by_line: dict[str, list[dict[str, Any]]] = {}
+    out: list[dict[str, Any]] = []
+    for vehicle in merged:
+        line = str(vehicle.get("line") or vehicle.get("lineFull") or "").strip().casefold()
+        bucket = by_line.setdefault(line, [])
+        lat = vehicle.get("lat")
+        lon = vehicle.get("lon")
+        if (
+            isinstance(lat, (int, float))
+            and isinstance(lon, (int, float))
+            and any(
+                not _same_source(vehicle, other)
+                and _distance_m(lat, lon, other["lat"], other["lon"]) <= _DEDUP_DISTANCE_M
+                for other in bucket
+            )
+        ):
+            continue
+        bucket.append(vehicle)
+        out.append(vehicle)
+    return out
+
+
+def _vehicle_payload(vehicles: list[dict[str, Any]]) -> dict[str, Any]:
+    # Single clock read, pinned to the schedule's timezone: serverTime and
+    # serverDate must carry the same instant (no midnight race), and the date
+    # must match the HAFAS service-date frame regardless of host TZ.
+    now = datetime.now(ZoneInfo("Europe/Berlin"))
+    return {
+        "vehicles": vehicles,
+        "serverTime": now.strftime("%H%M%S"),
+        "serverDate": now.strftime("%Y%m%d"),
+        "feeds": feed_health_snapshot(),
+    }
+
+
+def _viewport_ring(
+    viewport: tuple[float, float, float, float],
+) -> tuple[int, int, int]:
+    """Ring centre and radius covering the whole viewport rectangle."""
+    sw_lat, sw_lon, ne_lat, ne_lon = viewport
+    cx = int((sw_lon + ne_lon) / 2 * 1_000_000)
+    cy = int((sw_lat + ne_lat) / 2 * 1_000_000)
+    lat_span_m = (ne_lat - sw_lat) * 111_000
+    lon_span_m = (ne_lon - sw_lon) * 111_000 * math.cos(math.radians((sw_lat + ne_lat) / 2))
+    max_dist = int(min(80_000, math.hypot(lat_span_m / 2, lon_span_m / 2)))
+    return cx, cy, max_dist
+
+
+def _geopos_request(
+    source: dict[str, Any], cx: int, cy: int, max_dist: int, pos_mode: str
+) -> dict[str, Any]:
+    # "Nur GPS" (REPORT_ONLY) uses CALC_REPORT so journeys with a report keep
+    # their raw report positions while journeys without one are still returned
+    # with calculated positions (rendered grey by the client) instead of being
+    # omitted from the response entirely.
+    train_pos_mode = "CALC_REPORT" if pos_mode == "REPORT_ONLY" else pos_mode
+    return {
+        "ring": {"cCrd": {"x": cx, "y": cy}, "maxDist": max_dist},
+        "perSize": 120,
+        "perStep": 10,
+        "jnyFltrL": [
+            {
+                "type": "PROD",
+                "mode": "INC",
+                "value": busradar_config.source_bus_filter(source),
+            }
+        ],
+        "trainPosMode": train_pos_mode,
+    }
+
+
+async def _fetch_source_vehicles(
+    app: FastAPI,
+    source: dict[str, Any],
+    request: dict[str, Any],
+    proxy_module: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    return source, await proxy_module._hafas_call_via_app(
+        app, "JourneyGeoPos", request, source=source
+    )
+
+
+def _train_request(source: dict[str, Any], cx: int, cy: int, max_dist: int) -> dict[str, Any]:
+    return {
+        "ring": {"cCrd": {"x": cx, "y": cy}, "maxDist": max_dist},
+        "perSize": 120,
+        "perStep": 10,
+        "maxJny": 1000,
+        "jnyFltrL": [
+            {
+                "type": "PROD",
+                "mode": "INC",
+                "value": busradar_config.source_rail_filter(source),
+            }
+        ],
+        "trainPosMode": "CALC",
+    }
+
+
+async def _fetch_trains_for_viewport(
+    app: FastAPI, viewport: tuple[float, float, float, float]
+) -> dict[str, Any]:
+    """One shared train snapshot per quantized viewport/tick. Only called when
+    at least one subscriber's 30-minute train gate is active."""
+    import proxy as _proxy
+
+    source = busradar_config.train_source()
+    if source is None:
+        return {"error": "not_configured"}
+    cx, cy, max_dist = _viewport_ring(viewport)
+
+    async def fetch() -> dict[str, Any]:
+        res = await _proxy._hafas_call_via_app(
+            app, "JourneyGeoPos", _train_request(source, cx, cy, max_dist), source=source
+        )
+        if "error" in res:
+            return {"error": res["error"]}
+        source_id = str(source.get("id") or "")
+        trains: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for train in _proxy._flatten_vehicles(res):
+            jid = train.get("jid") or ""
+            if jid and jid in seen:
+                continue
+            if jid:
+                seen.add(jid)
+            train["source"] = source_id
+            trains.append(train)
+        return {"trains": trains}
+
+    return await cached_singleflight(
+        cache=_train_cache,
+        lock=_train_cache_lock,
+        inflight=_inflight_trains,
+        key=fanout.quantize_bbox(viewport),
+        ttl=_TRAIN_CACHE_TTL,
+        evict_at=200,
+        evict_keep=100,
+        fetch_fn=fetch,
+    )
+
+
 async def _fetch_vehicles_for_viewport(
     app: FastAPI,
     viewport: tuple[float, float, float, float],
     posMode: str,
+    enabled_sources: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Fetch one HAFAS snapshot for the given viewport. Uses bbox quantization
-    so subscribers within ~1.1 km share the singleflight inflight key; under
-    the same key, exactly one upstream HAFAS call runs regardless of how many
-    subscribers are pulling that quantized cell on the current tick."""
+    so subscribers within ~1.1 km share the singleflight inflight key; the key
+    also contains the selected source IDs, so a client that disabled a provider
+    gets its own snapshot without fetching that provider at all."""
     # Late import to keep `_flatten_vehicles` in proxy.py while avoiding the
     # proxy → sse_handler → proxy cycle at module load. Also routes the HAFAS
     # call through the proxy module so test patches on `proxy._hafas_call_via_app`
@@ -192,23 +533,34 @@ async def _fetch_vehicles_for_viewport(
 
     _flatten_vehicles = _proxy._flatten_vehicles
 
-    sw_lat, sw_lon, ne_lat, ne_lon = viewport
-    cx = int((sw_lon + ne_lon) / 2 * 1_000_000)
-    cy = int((sw_lat + ne_lat) / 2 * 1_000_000)
-    # Use max of lat/lon spans (in metres) so wide-short viewports still get coverage.
-    lat_span_m = (ne_lat - sw_lat) * 111_000
-    lon_span_m = (ne_lon - sw_lon) * 111_000 * math.cos(math.radians((sw_lat + ne_lat) / 2))
-    max_dist = int(min(80_000, max(lat_span_m, lon_span_m) / 2))
+    cx, cy, max_dist = _viewport_ring(viewport)
     posMode = posMode if posMode in ("CALC", "REPORT_ONLY") else "CALC"
 
-    hafas_req = {
-        "ring": {"cCrd": {"x": cx, "y": cy}, "maxDist": max_dist},
-        "perSize": 120,
-        "perStep": 10,
-        "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "32"}],
-        "trainPosMode": posMode,
-    }
-    key = ("sse", fanout.quantize_bbox(viewport), posMode)
+    configured = busradar_config.hafas_sources()
+    sources = busradar_config.sources_for_viewport(viewport)
+    if enabled_sources is not None:
+        allowed = set(enabled_sources)
+        # A source without an id cannot appear in the provider menu and stays
+        # enabled; only explicitly listed sources are filtered.
+        sources = [
+            src
+            for src in sources
+            if not src.get("id") or busradar_config.source_key(src) in allowed
+        ]
+    if posMode == "REPORT_ONLY":
+        # "Nur GPS" only queries report-capable sources; for those the request
+        # uses CALC_REPORT, which returns report positions where available and
+        # calculated positions for journeys without a report.
+        sources = [src for src in sources if src.get("report_only") is not False]
+    if not sources:
+        return {"error": "not_configured"} if not configured else _vehicle_payload([])
+    source_ids = tuple(busradar_config.source_key(src) for src in sources)
+    multi_source = len(configured) > 1
+    key: tuple[Any, ...] = ("sse", fanout.quantize_bbox(viewport), posMode)
+    # Provider filtering and multi-source fetches get their own cache slot.
+    # Legacy single-source calls keep the three-part key (and its tests).
+    if enabled_sources is not None or multi_source:
+        key += (source_ids,)
     existing = _inflight.get(key)
     if existing is not None and not existing.done():
         try:
@@ -237,19 +589,46 @@ async def _fetch_vehicles_for_viewport(
             oldest = next(iter(_inflight))
             if oldest != key:
                 _inflight.pop(oldest, None)
-        res = await _proxy._hafas_call_via_app(app, "JourneyGeoPos", hafas_req)
-        if "error" in res:
-            out = {"error": res["error"]}
+        if multi_source:
+            fetched = await asyncio.gather(
+                *[
+                    _fetch_source_vehicles(
+                        app,
+                        src,
+                        _geopos_request(src, cx, cy, max_dist, posMode),
+                        _proxy,
+                    )
+                    for src in sources
+                ]
+            )
+            vehicles: list[dict[str, Any]] = []
+            errors: list[str] = []
+            for src, res in fetched:
+                if "error" in res:
+                    errors.append(str(res["error"]))
+                    _record_feed_error(src)
+                    continue
+                source_id = str(src.get("id") or "")
+                source_vehicles = _flatten_vehicles(res)
+                _record_feed_health(src, res, source_vehicles)
+                for vehicle in source_vehicles:
+                    vehicle["source"] = source_id
+                    vehicles.append(vehicle)
+            if errors and len(errors) == len(fetched):
+                out = {"error": errors[0]}
+            else:
+                out = _vehicle_payload(_dedup_vehicles(vehicles))
         else:
-            # Single clock read, pinned to the schedule's timezone: serverTime and
-            # serverDate must carry the same instant (no midnight race), and the
-            # date must match the HAFAS service-date frame regardless of host TZ.
-            now = datetime.now(ZoneInfo("Europe/Berlin"))
-            out = {
-                "vehicles": _flatten_vehicles(res),
-                "serverTime": now.strftime("%H%M%S"),
-                "serverDate": now.strftime("%Y%m%d"),
-            }
+            source = sources[0]
+            request = _geopos_request(source, cx, cy, max_dist, posMode)
+            res = await _proxy._hafas_call_via_app(app, "JourneyGeoPos", request)
+            if "error" in res:
+                _record_feed_error(source)
+                out = {"error": res["error"]}
+            else:
+                vehicles = _flatten_vehicles(res)
+                _record_feed_health(source, res, vehicles)
+                out = _vehicle_payload(vehicles)
         if not fut.done():
             fut.set_result(out)
         return out
@@ -264,7 +643,7 @@ async def _fetch_vehicles_for_viewport(
             fut.set_exception(e)
         raise
     finally:
-        # Identity-compare: only remove if `_inflight[key]` is still OUR
+        # Identity-compare: only remove if `inflight[key]` is still OUR
         # future. A racing originator that won the next slot must not be
         # silently evicted.
         if _inflight.get(key) is fut:
@@ -451,12 +830,57 @@ async def _read_body_with_limit(request: Request, limit: int) -> bytes | None:
     return bytes(buf)
 
 
+def _lid_coords(lid: str) -> tuple[float, float] | None:
+    """Extract (lat, lon) from a HAFAS LID's X=/Y= fields, if present."""
+    mx = re.search(r"(?:^|@)X=(-?[0-9]+)", lid)
+    my = re.search(r"(?:^|@)Y=(-?[0-9]+)", lid)
+    if not mx or not my:
+        return None
+    lon = int(mx.group(1)) / 1_000_000
+    lat = int(my.group(1)) / 1_000_000
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return lat, lon
+
+
+def _sources_for_lid(lid: str) -> list[dict[str, Any]]:
+    """Sources whose coverage contains the LID, or all sources when the LID
+    carries no usable coordinates."""
+    sources = busradar_config.hafas_sources()
+    coords = _lid_coords(lid)
+    if coords is None:
+        return sources
+    lat, lon = coords
+    matched = busradar_config.all_sources_for_viewport((lat, lon, lat, lon))
+    return matched or sources
+
+
 async def _fetch_journey_for_subscriber(app: FastAPI, jid: str) -> dict[str, Any]:
     """Shared HAFAS journey fetch with cache. Singleflight collapses concurrent
     fetches for the same jid across subscribers onto a single upstream call."""
     # Resolve `_hafas_call_via_app` via the proxy module so that tests
     # patching `proxy._hafas_call_via_app` reach this call site too.
     import proxy as _proxy
+
+    sources = busradar_config.hafas_sources()
+    if len(sources) <= 1:
+
+        async def fetch_fn() -> dict[str, Any]:
+            return await _proxy._hafas_call_via_app(
+                app, "JourneyDetails", {"jid": jid, "getPolyline": True}
+            )
+    else:
+
+        async def fetch_fn() -> dict[str, Any]:
+            last: dict[str, Any] | None = None
+            for src in sources:
+                res = await _proxy._hafas_call_via_app(
+                    app, "JourneyDetails", {"jid": jid, "getPolyline": True}, source=src
+                )
+                if "error" not in res:
+                    return res
+                last = res
+            return last or {"error": "not_configured"}
 
     return await cached_singleflight(
         cache=_journey_cache,
@@ -466,10 +890,21 @@ async def _fetch_journey_for_subscriber(app: FastAPI, jid: str) -> dict[str, Any
         ttl=_JOURNEY_CACHE_TTL,
         evict_at=200,
         evict_keep=100,
-        fetch_fn=lambda: _proxy._hafas_call_via_app(
-            app, "JourneyDetails", {"jid": jid, "getPolyline": True}
-        ),
+        fetch_fn=fetch_fn,
     )
+
+
+async def _fetch_sub_vehicles(app: FastAPI, sub: fanout.Subscriber) -> dict[str, Any] | None:
+    """Call the viewport fetch with the subscriber's provider selection.
+
+    The three-argument call is kept for subscribers that never sent a provider
+    list, preserving the legacy fetch path and its tests.
+    """
+    if sub.viewport is None:
+        return None
+    if sub.enabled_sources is None:
+        return await _fetch_vehicles_for_viewport(app, sub.viewport, sub.pos_mode)
+    return await _fetch_vehicles_for_viewport(app, sub.viewport, sub.pos_mode, sub.enabled_sources)
 
 
 async def _fetch_stationboard_for_subscriber(
@@ -477,12 +912,63 @@ async def _fetch_stationboard_for_subscriber(
 ) -> dict[str, Any]:
     """Shared HAFAS stationboard fetch with cache. Singleflight by
     (lid, board_type, dur) so concurrent subscribers for the same stop and
-    side share whenever they want the same window. ARR pushes are enabled
-    via the StationSelection discriminator field on the SSE side; the legacy
-    POST endpoint uses DEP with dur=60."""
+    side share whenever they want the same window. With multiple sources the
+    LID coordinates narrow the candidate set; a wrong source may answer OK
+    with an empty board, so a non-empty board wins."""
     import proxy as _proxy
 
     cache_key = (lid, board_type, dur)
+    multi_source = len(busradar_config.hafas_sources()) > 1
+
+    if not multi_source:
+
+        async def fetch_fn() -> dict[str, Any]:
+            return await _proxy._hafas_call_via_app(
+                app,
+                "StationBoard",
+                {
+                    "stbLoc": {"lid": lid},
+                    "type": board_type,
+                    "dur": dur,
+                    "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "32"}],
+                },
+            )
+    else:
+
+        async def fetch_fn() -> dict[str, Any]:
+            first_empty: dict[str, Any] | None = None
+            last: dict[str, Any] | None = None
+            for src in _sources_for_lid(lid):
+                res = await _proxy._hafas_call_via_app(
+                    app,
+                    "StationBoard",
+                    {
+                        "stbLoc": {"lid": lid},
+                        "type": board_type,
+                        "dur": dur,
+                        "jnyFltrL": [
+                            {
+                                "type": "PROD",
+                                "mode": "INC",
+                                "value": (
+                                    busradar_config.source_rail_filter(src)
+                                    if busradar_config.is_train_source(src)
+                                    else busradar_config.source_bus_filter(src)
+                                ),
+                            }
+                        ],
+                    },
+                    source=src,
+                )
+                if "error" in res:
+                    last = res
+                    continue
+                if res.get("jnyL"):
+                    return res
+                if first_empty is None:
+                    first_empty = res
+            return first_empty or last or {"error": "not_configured"}
+
     return await cached_singleflight(
         cache=_stationboard_cache,
         lock=_stationboard_cache_lock,
@@ -491,17 +977,18 @@ async def _fetch_stationboard_for_subscriber(
         ttl=_STATIONBOARD_CACHE_TTL,
         evict_at=500,
         evict_keep=250,
-        fetch_fn=lambda: _proxy._hafas_call_via_app(
-            app,
-            "StationBoard",
-            {
-                "stbLoc": {"lid": lid},
-                "type": board_type,
-                "dur": dur,
-                "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "32"}],
-            },
-        ),
+        fetch_fn=fetch_fn,
     )
+
+
+class TrainsPayload(BaseModel):
+    """Opt-in/opt-out for the 30-minute train layer."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    # Remaining seconds after a page reload. The server clamps this to the
+    # 30-minute cap; None means a fresh full slot.
+    remaining: int | None = Field(default=None, ge=1, le=TRAIN_TRACKING_MAX_SECONDS)
 
 
 class SelectPayload(BaseModel):
@@ -861,11 +1348,21 @@ async def handle_sse_stream(request: Request, app_version: str) -> Response:
                 # viewport POSTs don't shift this sub's cadence.
                 # last_emitted_tick_push_seq starts as None so the first tick
                 # after subscribe (or after a posMode toggle) always emits.
+                vehicles_due = True
                 if sub.pos_mode == "REPORT_ONLY":
                     now_tick_push = fanout.tick_push_seq
                     if not _report_only_should_emit(now_tick_push, sub.last_emitted_tick_push_seq):
+                        vehicles_due = False
+                    else:
+                        sub.last_emitted_tick_push_seq = now_tick_push
+                    if not vehicles_due and sub.trains_until is None:
                         continue
-                    sub.last_emitted_tick_push_seq = now_tick_push
+
+                now_mono = time.monotonic()
+                trains_due = sub.trains_until is not None and now_mono < sub.trains_until
+                trains_expired = sub.trains_until is not None and not trains_due
+                if trains_expired:
+                    sub.trains_until = None
 
                 # New tick. Fetch vehicles + detail (if a selection is set)
                 # in parallel so per-tick wall-clock is max(latencies), not
@@ -876,16 +1373,23 @@ async def handle_sse_stream(request: Request, app_version: str) -> Response:
 
                 tasks: list[Awaitable[Any]] = []
                 tasks.append(
-                    _fetch_vehicles_for_viewport(request.app, sub.viewport, sub.pos_mode)
-                    if sub.viewport
+                    _fetch_sub_vehicles(request.app, sub)
+                    if vehicles_due and sub.viewport
                     else _noop_async(None)
                 )
                 tasks.append(
-                    _fetch_for_selection(request.app, sel) if sel is not None else _noop_async(None)
+                    _fetch_for_selection(request.app, sel)
+                    if vehicles_due and sel is not None
+                    else _noop_async(None)
+                )
+                tasks.append(
+                    _fetch_trains_for_viewport(request.app, sub.viewport)
+                    if trains_due and sub.viewport
+                    else _noop_async(None)
                 )
 
                 results = await asyncio.gather(*tasks, return_exceptions=True)
-                snap, detail_res = results[0], results[1]
+                snap, detail_res, train_res = results[0], results[1], results[2]
 
                 # In REPORT_ONLY, splice the followed bus's REAL GPS position
                 # into the journey payload when it is off the viewport ring
@@ -912,7 +1416,7 @@ async def handle_sse_stream(request: Request, app_version: str) -> Response:
                 yield_start = time.monotonic()
 
                 # Emit vehicles first (the map updates fastest).
-                if sub.viewport:
+                if vehicles_due and sub.viewport:
                     if isinstance(snap, Exception):
                         yield _format_sse(
                             "error",
@@ -928,6 +1432,40 @@ async def handle_sse_stream(request: Request, app_version: str) -> Response:
                         )
                     elif isinstance(snap, dict):
                         yield _format_sse("vehicles", snap)
+
+                if trains_due or trains_expired:
+                    remaining = max(0, int(sub.trains_until - now_mono)) if sub.trains_until else 0
+                    if trains_expired:
+                        yield _format_sse(
+                            "trains",
+                            {"enabled": False, "expired": True, "remaining": 0, "trains": []},
+                        )
+                    elif isinstance(train_res, Exception) or (
+                        isinstance(train_res, dict) and "error" in train_res
+                    ):
+                        yield _format_sse(
+                            "trains",
+                            {
+                                "enabled": True,
+                                "remaining": remaining,
+                                "trains": [],
+                                "error": "upstream",
+                            },
+                        )
+                    elif train_res is None:
+                        yield _format_sse(
+                            "trains",
+                            {"enabled": True, "remaining": remaining, "trains": []},
+                        )
+                    elif isinstance(train_res, dict):
+                        yield _format_sse(
+                            "trains",
+                            {
+                                "enabled": True,
+                                "remaining": remaining,
+                                "trains": train_res.get("trains", []),
+                            },
+                        )
 
                 # Detail-panel push. Selection-seq guard discards stale fetch
                 # results for a selection the user has already swapped away
@@ -1036,18 +1574,26 @@ async def handle_viewport(request: Request) -> JSONResponse:
     new_quantized = fanout.quantize_bbox(new_bbox)
     bbox_changed = sub.last_viewport_bbox != new_quantized
     posmode_changed = sub.pos_mode != payload.posMode
+    if payload.sources is None:
+        new_sources: tuple[str, ...] | None = None
+    else:
+        allowed = {busradar_config.source_key(src) for src in busradar_config.bus_sources()}
+        new_sources = tuple(sorted({src for src in payload.sources if src in allowed}))
+    sources_changed = sub.enabled_sources != new_sources
     sub.viewport = new_bbox
-    if bbox_changed or posmode_changed:
+    if bbox_changed or posmode_changed or sources_changed:
         # Reset the REPORT_ONLY skip anchor so this explicit user action
-        # (pan/zoom or mode switch) emits on the very next wake instead of
-        # waiting for the next tick-aligned push. last_emitted_tick_push_seq
-        # is anchored to the global tick_push_seq, which fire_tick() below does
-        # NOT bump — so without this reset a pan in REPORT_ONLY woke the
-        # loop but the skip gate (no tick_push_seq advance) suppressed the emit,
-        # and the new viewport's buses only appeared on the next tick-aligned
-        # push. None means "next wake always emits", then it re-anchors.
+        # (pan/zoom, mode switch, or provider toggle) emits on the very next
+        # wake instead of waiting for the next tick-aligned push.
+        # last_emitted_tick_push_seq is anchored to the global tick_push_seq,
+        # which fire_tick() below does NOT bump — so without this reset a pan in
+        # REPORT_ONLY woke the loop but the skip gate (no tick_push_seq advance)
+        # suppressed the emit, and the new viewport's buses only appeared on the
+        # next tick-aligned push. None means "next wake always emits", then it
+        # re-anchors.
         sub.last_emitted_tick_push_seq = None
     sub.pos_mode = payload.posMode
+    sub.enabled_sources = new_sources
     sub.last_viewport_bbox = new_quantized
 
     # Probe the viewport-cardinality inflection point. One-shot warning when
@@ -1059,16 +1605,17 @@ async def handle_viewport(request: Request) -> JSONResponse:
     # paths so one user's actions can't flood HAFAS:
     #   - bbox change → global fire_tick (globally rate-limited): wakes every sub
     #     to refetch its own viewport, shared via singleflight per quantized bbox.
-    #   - posMode change → per-sub poke: wakes ONLY this sub for an immediate
-    #     new-mode emit instead of waiting up to one push (≤10s). NOT a global
-    #     fire_tick — that would amplify one UI action to all subs (white-hat
-    #     finding). poke sets sub.force_emit + a per-sub-throttled, globally
-    #     rate-limited notify; if throttled, force_emit still makes the next push
-    #     emit. sub.pos_mode / sub.viewport / last_emitted_tick_push_seq=None are
-    #     already set above, so poke is pure signaling and the loop fetches new-mode.
+    #   - posMode/provider change → per-sub poke: wakes ONLY this sub for an
+    #     immediate new-selection emit instead of waiting up to one push (≤10s).
+    #     NOT a global fire_tick — that would amplify one UI action to all subs
+    #     (white-hat finding). poke sets sub.force_emit + a per-sub-throttled,
+    #     globally rate-limited notify; if throttled, force_emit still makes the
+    #     next push emit. sub.pos_mode / sub.enabled_sources / sub.viewport /
+    #     last_emitted_tick_push_seq=None are already set above, so poke is pure
+    #     signaling and the loop fetches the new selection.
     # Independent ifs (not elif): if both changed, force_emit guarantees the emit
     # even when the global fire_tick bucket is empty. A single wake consumes both.
-    if posmode_changed:
+    if posmode_changed or sources_changed:
         await fanout.poke(sub)
     if bbox_changed:
         await fanout.fire_tick()
@@ -1127,3 +1674,43 @@ async def handle_select(request: Request) -> JSONResponse:
     # The next natural HAFAS tick (≤30s) ships the selection; the client's
     # one-off fetch on panel-open covers the immediate-feedback case.
     return JSONResponse(content={"ok": True})
+
+
+async def handle_trains(request: Request) -> JSONResponse:
+    """Enable/disable the opt-in train layer. The server owns the 30-minute
+    deadline; a repeated enable does not extend an already-running slot."""
+    raw = await _read_body_with_limit(request, SSE_BODY_LIMIT)
+    if raw is None:
+        _audit("body-too-large", _client_ip(request))
+        return _err_response("body_too_large")
+
+    sub, err = _lookup_subscriber(request)
+    if err or sub is None:
+        return _err_response(err or "unknown_connection")
+
+    if not _rate_check_request(request, sub):
+        return JSONResponse(
+            status_code=429,
+            content={"error": "rate_limit", "scope": "subscriber"},
+            headers={"Retry-After": "1"},
+        )
+
+    try:
+        payload = TrainsPayload.model_validate_json(raw)
+    except Exception:
+        return JSONResponse(status_code=422, content={"error": "invalid_payload"})
+
+    now = time.monotonic()
+    if payload.enabled:
+        if sub.trains_until is None or sub.trains_until <= now:
+            requested = (
+                payload.remaining if payload.remaining is not None else TRAIN_TRACKING_MAX_SECONDS
+            )
+            sub.trains_until = now + min(TRAIN_TRACKING_MAX_SECONDS, requested)
+        remaining = max(0, int(sub.trains_until - now))
+        await fanout.poke(sub)
+    else:
+        sub.trains_until = None
+        remaining = 0
+
+    return JSONResponse(content={"ok": True, "enabled": payload.enabled, "remaining": remaining})

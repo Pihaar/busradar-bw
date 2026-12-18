@@ -1,5 +1,5 @@
 """
-Busradar BW — HAFAS upstream client.
+Busradar DE — HAFAS upstream client.
 
 Owns the HAFAS envelope builder, circuit breaker, and the single async entry
 point `_hafas_call_via_app` that every other module funnels through. The HAFAS
@@ -119,10 +119,12 @@ def lid_is_safe(lid: str) -> bool:
 log = logging.getLogger("busradar")
 
 
-def _build_hafas_envelope(method: str, req: dict[str, Any]) -> dict[str, Any]:
-    src = busradar_config.primary_source() or {}
+def _build_hafas_envelope(
+    method: str, req: dict[str, Any], source: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    src = source if source is not None else (busradar_config.primary_source() or {})
     client = src.get("client", {}) if isinstance(src.get("client"), dict) else {}
-    return {
+    env: dict[str, Any] = {
         "auth": {"type": "AID", "aid": src.get("aid", "")},
         "client": {
             "type": client.get("type", "AND"),
@@ -130,11 +132,16 @@ def _build_hafas_envelope(method: str, req: dict[str, Any]) -> dict[str, Any]:
             "v": client.get("v", ""),
             "name": client.get("name", ""),
         },
-        "ext": src.get("ext", ""),
-        "ver": src.get("ver", ""),
         "lang": "de",
         "svcReqL": [{"meth": method, "req": req}],
     }
+    # Some providers (e.g. SaarVV) reject an empty ext/ver; only send fields
+    # the source actually carries.
+    if src.get("ext"):
+        env["ext"] = src["ext"]
+    if src.get("ver"):
+        env["ver"] = src["ver"]
+    return env
 
 
 class _CircuitBreaker:
@@ -162,9 +169,31 @@ class _CircuitBreaker:
 
 
 breaker = _CircuitBreaker()
+_source_breakers: dict[str, _CircuitBreaker] = {}
 
 
-async def _hafas_call_via_app(app: FastAPI, method: str, req: dict[str, Any]) -> dict[str, Any]:
+def _breaker_for(source: dict[str, Any] | None) -> _CircuitBreaker:
+    """Primary-source calls share the public `breaker`; every other source gets
+    its own breaker so one sick provider cannot block the healthy ones."""
+    if source is None:
+        return breaker
+    primary = busradar_config.primary_source()
+    if primary is not None and (
+        source.get("id") == primary.get("id") and source.get("endpoint") == primary.get("endpoint")
+    ):
+        return breaker
+    key = str(source.get("id") or source.get("endpoint") or "")
+    if not key:
+        return breaker
+    return _source_breakers.setdefault(key, _CircuitBreaker())
+
+
+async def _hafas_call_via_app(
+    app: FastAPI,
+    method: str,
+    req: dict[str, Any],
+    source: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Call HAFAS using the app-state httpx client. The primary entry point —
     used by all SSE-side helpers that don't have a per-request object.
 
@@ -176,10 +205,11 @@ async def _hafas_call_via_app(app: FastAPI, method: str, req: dict[str, Any]) ->
         Does NOT count toward the breaker — otherwise an attacker can trip
         global outage with 3 syntactically-valid but semantically-bad LIDs.
     """
-    if breaker.is_open:
+    src_breaker = _breaker_for(source)
+    if src_breaker.is_open:
         return {"error": "upstream_unavailable", "detail": "Service temporarily unavailable"}
 
-    src = busradar_config.primary_source()
+    src = source if source is not None else busradar_config.primary_source()
     if src is None or not busradar_config.is_valid_endpoint(src.get("endpoint")):
         # Fail closed: no valid HAFAS source configured (missing env /
         # EnvironmentFile, or a non-https endpoint rejected at config parse).
@@ -187,7 +217,7 @@ async def _hafas_call_via_app(app: FastAPI, method: str, req: dict[str, Any]) ->
         return {"error": "not_configured", "detail": "No HAFAS source configured"}
     endpoint = src["endpoint"]
 
-    payload = _build_hafas_envelope(method, req)
+    payload = _build_hafas_envelope(method, req, source=src)
     try:
         resp = await app.state.client.post(endpoint, json=payload)
         resp.raise_for_status()
@@ -198,16 +228,16 @@ async def _hafas_call_via_app(app: FastAPI, method: str, req: dict[str, Any]) ->
         # the breaker on caller-error.
         if data.get("err") != "OK":
             log.warning("[hafas] api_error method=%s err=%s", method, data.get("err"))
-            breaker.record_success()  # upstream is reachable; reset failure streak
+            src_breaker.record_success()  # upstream is reachable; reset failure streak
             return {"error": "upstream_error", "detail": "HAFAS error"}
 
         svc_res = data.get("svcResL", [{}])[0]
         if svc_res.get("err") != "OK":
             log.warning("[hafas] svc_error method=%s err=%s", method, svc_res.get("err"))
-            breaker.record_success()
+            src_breaker.record_success()
             return {"error": "upstream_error", "detail": "HAFAS service error"}
 
-        breaker.record_success()
+        src_breaker.record_success()
         return cast("dict[str, Any]", svc_res.get("res", {}))
 
     except httpx.PoolTimeout:
@@ -219,11 +249,11 @@ async def _hafas_call_via_app(app: FastAPI, method: str, req: dict[str, Any]) ->
         log.warning("[hafas] pool_exhausted method=%s", method)
         return {"error": "pool_exhausted", "detail": "Connection pool exhausted"}
     except httpx.TimeoutException:
-        breaker.record_failure()
+        src_breaker.record_failure()
         log.warning("[hafas] timeout method=%s", method)
         return {"error": "upstream_timeout", "detail": "HAFAS did not respond in time"}
     except httpx.HTTPError as e:
-        breaker.record_failure()
+        src_breaker.record_failure()
         log.error("[hafas] http_error method=%s type=%s", method, type(e).__name__)
         return {"error": "upstream_error", "detail": "Upstream HTTP error"}
     except Exception:

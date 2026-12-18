@@ -1,5 +1,5 @@
 """
-Busradar BW — GPS Tick Tracking
+Busradar DE — GPS Tick Tracking
 
 Detects the 30-second GPS update cadence of the HAFAS API,
 provides tick predictions for cache invalidation and client polling hints.

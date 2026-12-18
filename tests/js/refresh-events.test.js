@@ -42,6 +42,7 @@ vi.mock('../../static/status.js', () => ({
   showPersistentError: vi.fn(),
   clearPersistentError: vi.fn(),
   announce: vi.fn(),
+  updateFeedWarning: vi.fn(),
   formatStatusText: vi.fn(() => 'status'),
 }));
 
@@ -670,7 +671,8 @@ describe('_viewportPayload — follow widens the fetch ring so a zoomed-in bus s
   beforeEach(() => {
     state.followBus = false;
     state.selectedJid = null;
-    settings.current = { posMode: 'CALC' };
+    settings.current = { posMode: 'CALC', disabledProviders: [] };
+    settings.providers = [];
     // Tiny viewport (~200 m) centered on Sandhausen, as when strongly zoomed in.
     state.map = {
       getCenter: () => ({ lat: 49.342, lng: 8.66 }),
@@ -739,6 +741,23 @@ describe('_viewportPayload — follow widens the fetch ring so a zoomed-in bus s
     const p = _viewportPayload();
     expect(p.posMode).toBe('CALC');
     settings.current = saved;
+  });
+
+  it('omits sources until the provider list has loaded', () => {
+    settings.providers = [];
+    expect(_viewportPayload().sources).toBeUndefined();
+  });
+
+  it('sends the enabled providers and an empty list when all are disabled', () => {
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    expect(_viewportPayload().sources).toEqual(['bw']);
+    settings.current.disabledProviders = ['bw', 'rmv'];
+    expect(_viewportPayload().sources).toEqual([]);
+    settings.providers = [];
   });
 });
 

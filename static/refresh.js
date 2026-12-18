@@ -13,6 +13,7 @@ import {
 import { api, trackedFetch } from './api.js';
 import {
   markers,
+  trainMarkers,
   stopsLayer,
   startLocationWatch,
   stopLocationWatch,
@@ -27,6 +28,7 @@ import {
   clearPersistentError,
   announce,
   formatStatusText,
+  updateFeedWarning,
 } from './status.js';
 
 // Re-export for init.js and other consumers
@@ -216,6 +218,7 @@ export function startStream() {
       _maybeUpdateAppVersion(d.appVersion);
     } catch (e) {}
     _sendCurrentViewport();
+    _restoreTrainTracking();
     // Re-send the active selection too. A reconnect creates a FRESH subscriber
     // on the server with no selection (only the viewport is re-sent above), so
     // journey/stationboard detail pushes would silently stop until the user
@@ -245,6 +248,17 @@ export function startStream() {
     _sselog('vehicles', { n: (data.vehicles || []).length });
     if (window.__busradarVerbose) debugLog('sse vehicles', { count: (data.vehicles || []).length });
     _handleVehiclesPayload(data);
+  });
+
+  _es.addEventListener('trains', function (ev) {
+    let data;
+    try {
+      data = JSON.parse(ev.data);
+    } catch (e) {
+      return;
+    }
+    _sselog('trains', { n: (data.trains || []).length });
+    _handleTrainsPayload(data);
   });
 
   _es.addEventListener('journey', function (ev) {
@@ -641,13 +655,16 @@ export function _viewportPayload() {
     neLon = Math.min(180, Math.max(neLon, c.lng + dLon));
   }
 
-  return {
+  var payload = {
     swLat: swLat,
     swLon: swLon,
     neLat: neLat,
     neLon: neLon,
     posMode: (settings.current && settings.current.posMode) || 'CALC',
   };
+  var enabledSources = settings._enabledSourceIds();
+  if (enabledSources !== null) payload.sources = enabledSources;
+  return payload;
 }
 
 function _sendCurrentViewport() {
@@ -1225,6 +1242,139 @@ if (typeof window !== 'undefined') {
   });
 }
 
+// === Train layer ===
+// Opt-in, server-gated: default off, max 30 minutes, no polling while no
+// subscriber has an active deadline. `state.trains` holds only train markers.
+var _trainTimer = null;
+var TRAIN_STATE_KEY = 'busradar_train_state_v1';
+
+function _saveTrainState() {
+  try {
+    if (state.trainsEnabled && state.trainsUntil > Date.now()) {
+      localStorage.setItem(TRAIN_STATE_KEY, JSON.stringify({ until: state.trainsUntil }));
+    } else {
+      localStorage.removeItem(TRAIN_STATE_KEY);
+    }
+  } catch (e) {}
+}
+
+function _loadTrainState() {
+  try {
+    var raw = localStorage.getItem(TRAIN_STATE_KEY);
+    if (!raw) return 0;
+    var parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.until === 'number' && isFinite(parsed.until)) {
+      return parsed.until;
+    }
+  } catch (e) {}
+  return 0;
+}
+
+function _clearTrainState() {
+  try {
+    localStorage.removeItem(TRAIN_STATE_KEY);
+  } catch (e) {}
+}
+
+function _restoreTrainTracking() {
+  if (settings.current && settings.current.posMode === 'REPORT_ONLY') {
+    _clearTrainState();
+    return;
+  }
+  var until = state.trainsUntil || _loadTrainState();
+  if (!until) return;
+  var remaining = Math.ceil((until - Date.now()) / 1000);
+  if (remaining <= 0) {
+    _clearTrainState();
+    return;
+  }
+  state.trainsUntil = until;
+  api
+    .setTrains(true, remaining)
+    .then(function (data) {
+      if (!data || data.enabled === false) {
+        _applyTrainsDisabled(false);
+        return;
+      }
+      _applyTrainsEnabled(data.remaining != null ? data.remaining : remaining);
+    })
+    .catch(function () {});
+}
+
+function _trainTick() {
+  var left = Math.max(0, Math.ceil((state.trainsUntil - Date.now()) / 1000));
+  var hint = document.getElementById('hint-trains');
+  if (hint && state.trainsEnabled) {
+    hint.hidden = false;
+    hint.textContent = t('trains_active', { min: Math.ceil(left / 60) });
+  }
+  if (left <= 0 && state.trainsEnabled) {
+    _applyTrainsDisabled(true);
+  }
+}
+
+function _applyTrainsEnabled(remaining) {
+  state.trainsEnabled = true;
+  state.trainsUntil = Date.now() + Math.max(0, remaining) * 1000;
+  _saveTrainState();
+  if (settings._updateGroup) settings._updateGroup('setting-trains', 'on');
+  if (_trainTimer) clearInterval(_trainTimer);
+  _trainTimer = setInterval(_trainTick, 1000);
+  _trainTick();
+}
+
+function _applyTrainsDisabled(expired) {
+  var wasEnabled = state.trainsEnabled;
+  state.trainsEnabled = false;
+  state.trainsUntil = 0;
+  _clearTrainState();
+  if (_trainTimer) {
+    clearInterval(_trainTimer);
+    _trainTimer = null;
+  }
+  trainMarkers.clear();
+  state.trains.clear();
+  if (settings._updateGroup) settings._updateGroup('setting-trains', 'off');
+  var hint = document.getElementById('hint-trains');
+  if (hint) {
+    hint.hidden = true;
+    hint.textContent = '';
+  }
+  if (expired && wasEnabled) announce(t('trains_expired'));
+}
+
+export function setTrainTracking(enabled) {
+  if (!enabled) {
+    _applyTrainsDisabled(false);
+    return api.setTrains(false).catch(function () {});
+  }
+  return api
+    .setTrains(true)
+    .then(function (data) {
+      _applyTrainsEnabled(data && data.remaining ? data.remaining : 0);
+      announce(t('trains_enabled'));
+      return data;
+    })
+    .catch(function () {
+      _applyTrainsDisabled(false);
+      announce(t('trains_failed'));
+      return null;
+    });
+}
+
+function _handleTrainsPayload(data) {
+  if (settings.current && settings.current.posMode === 'REPORT_ONLY') {
+    _applyTrainsDisabled(false);
+    return;
+  }
+  if (!data || data.enabled === false || data.expired) {
+    _applyTrainsDisabled(!!(data && data.expired));
+    return;
+  }
+  if (data.remaining != null) _applyTrainsEnabled(data.remaining);
+  trainMarkers.updateAll(data.trains || []);
+}
+
 // === Vehicle-payload handler ===
 // Receives `vehicles` SSE events. Updates markers, status, follow-bus pan,
 // and triggers URL-restore on first delivery. Detail-panel updates flow
@@ -1279,6 +1429,8 @@ function _handleVehiclesPayload(data) {
   const visibleCount =
     markers._lastVisibleCount != null ? markers._lastVisibleCount : vehicles.length;
   updateStatus(visibleCount, data.dataAge, state._lastConnectedClients);
+  if (Array.isArray(data.feeds)) settings.updateFeedHealth(data.feeds);
+  updateFeedWarning(settings.getFeedWarnings());
 
   if (state.followBus && state.selectedJid) {
     const followEntry = state.vehicles.get(state.selectedJid);

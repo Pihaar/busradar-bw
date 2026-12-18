@@ -256,6 +256,44 @@ describe('ui.renderJourneyStops', () => {
     expect(ui.stopList.querySelector('.stop-msg')).not.toBeNull();
   });
 
+  it('names cancelled stops and marks cancelled/added stop rows', () => {
+    const data = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590) },
+          { locX: 1, dTimeS: hhmmss(610), dCncl: true, aCncl: true },
+          { locX: 1, dTimeS: hhmmss(611), isAdd: true },
+        ],
+      },
+      common: { locL: [{ name: 'A' }, { name: 'B' }] },
+    };
+    ui.renderJourneyStops(data);
+    const banner = ui.stopList.parentNode.querySelector('.journey-msg-container');
+    expect(banner.textContent).toContain('Halt geändert: B');
+    expect(banner.textContent).not.toContain('Halt entfällt: B');
+    const rows = ui.stopList.querySelectorAll('.stop-item');
+    expect(rows[1].classList.contains('stop-item--cancelled')).toBe(true);
+    expect(rows[2].classList.contains('stop-item--additional')).toBe(true);
+    expect(rows[1].querySelector('.stop-status--cancelled').textContent).toBe('Halt entfällt');
+    expect(rows[2].querySelector('.stop-status--additional').textContent).toBe('Zusatzhalt');
+  });
+
+  it('names a truly omitted stop when no added replacement exists', () => {
+    const data = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590) },
+          { locX: 1, dTimeS: hhmmss(610), dCncl: true },
+        ],
+      },
+      common: { locL: [{ name: 'A' }, { name: 'B' }] },
+    };
+    ui.renderJourneyStops(data);
+    const banner = ui.stopList.parentNode.querySelector('.journey-msg-container');
+    expect(banner.textContent).toContain('Halt entfällt: B');
+    expect(banner.querySelector('.journey-msg-banner--cancelled')).not.toBeNull();
+  });
+
   it('adds a day-offset badge when a stop time carries a day offset', () => {
     // "241000" → 24:10 = +1 day badge via getDayOffset
     ui.renderJourneyStops(

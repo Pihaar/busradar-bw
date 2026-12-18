@@ -17,13 +17,15 @@ import {
   showError,
   showPersistentError,
   clearPersistentError,
+  updateFeedWarning,
 } from '../../static/status.js';
 
 function fixture() {
   document.body.innerHTML =
     '<div id="sr-announcer"></div>' +
     '<span class="status-dot"></span>' +
-    '<span id="status-text"></span>';
+    '<span id="status-text"></span>' +
+    '<div id="status-warning" hidden></div>';
 }
 
 beforeEach(() => {
@@ -172,6 +174,26 @@ describe('updateStatus', () => {
   it('passes the users argument through to the status text', () => {
     updateStatus(3, null, '2');
     expect(document.getElementById('status-text').textContent).toContain('2 Nutzer');
+  });
+});
+
+describe('updateFeedWarning', () => {
+  it('shows the affected feeds and hides when cleared', () => {
+    updateFeedWarning(['Baden-Württemberg', 'RMV']);
+    const el = document.getElementById('status-warning');
+    expect(el.hidden).toBe(false);
+    expect(el.textContent).toContain('Baden-Württemberg, RMV');
+    updateFeedWarning([]);
+    expect(el.hidden).toBe(true);
+    expect(el.textContent).toBe('');
+  });
+
+  it('tolerates a missing element and non-array input', () => {
+    document.getElementById('status-warning').remove();
+    expect(() => updateFeedWarning(['X'])).not.toThrow();
+    document.body.innerHTML = '<div id="status-warning" hidden></div>';
+    updateFeedWarning(null);
+    expect(document.getElementById('status-warning').hidden).toBe(true);
   });
 });
 

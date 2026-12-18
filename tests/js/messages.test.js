@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extractHafasMessages } from './utils.js';
+import { extractHafasMessages, summarizeStopChanges } from './utils.js';
 
 describe('extractHafasMessages', () => {
   function makeCommon(remL, himL) {
@@ -98,6 +98,28 @@ describe('extractHafasMessages', () => {
     var result = extractHafasMessages(makeCommon(remL), msgL, []);
     expect(result.journeyLevel).toHaveLength(4);
     expect(result.journeyLevel[0].text).toBe('Behindertengerecht');
+  });
+
+  it('labels known internal type I metadata, drops unknown internal entries', () => {
+    var remL = [
+      { type: 'I', code: 'RT', txtN: '38428' },
+      { type: 'I', code: 'FD', txtN: '038428' },
+      { type: 'I', code: 'KA', txtN: '0;0;0;0;0;0 (Bruchsal - Lingenfeld)' },
+      { type: 'I', code: 'XX', txtN: 'not for users' },
+    ];
+    var msgL = remL.map(function (_, i) {
+      return makeMsg('REM', { remX: i });
+    });
+    var result = extractHafasMessages(makeCommon(remL), msgL, []);
+    expect(
+      result.journeyLevel.map(function (m) {
+        return m.text;
+      }),
+    ).toEqual([
+      'Zugnummer: 38428',
+      'Fahrzeugumlauf: 038428',
+      'Kursabschnitt: 0;0;0;0;0;0 (Bruchsal - Lingenfeld)',
+    ]);
   });
 
   it('truncates txtN > 500 chars (trim before slice)', () => {
@@ -236,6 +258,49 @@ describe('extractHafasMessages', () => {
     expect(result.perStopByLocX[1]).toHaveLength(2);
     expect(result.perStopByLocX[1][0].text).toBe('platform change A');
     expect(result.perStopByLocX[1][1].text).toBe('platform change B');
+  });
+
+  it('summarizeStopChanges lists cancelled and added names once', () => {
+    var common = { locL: [{ name: 'A' }, { name: 'B' }] };
+    var stopL = [
+      { locX: 0, dCncl: true },
+      { locX: 0, aCncl: true },
+      { locX: 1, isAdd: true },
+      { locX: 1, isAdd: true },
+      { locX: 99 },
+      null,
+    ];
+    expect(summarizeStopChanges(common, stopL)).toEqual({
+      cancelled: ['A'],
+      additional: ['B'],
+      replaced: [],
+    });
+  });
+
+  it('summarizeStopChanges flags a cancelled stop with an added replacement', () => {
+    var common = { locL: [{ name: 'A' }] };
+    var stopL = [
+      { locX: 0, dCncl: true },
+      { locX: 0, isAdd: true },
+    ];
+    expect(summarizeStopChanges(common, stopL)).toEqual({
+      cancelled: ['A'],
+      additional: ['A'],
+      replaced: ['A'],
+    });
+  });
+
+  it('summarizeStopChanges tolerates missing common/stop data and nameless stops', () => {
+    expect(summarizeStopChanges(null, null)).toEqual({
+      cancelled: [],
+      additional: [],
+      replaced: [],
+    });
+    expect(summarizeStopChanges({ locL: [] }, [{ locX: 0, dCncl: true }])).toEqual({
+      cancelled: [],
+      additional: [],
+      replaced: [],
+    });
   });
 
   it('non-Rundkurs, fLocX <= firstLocX but tLocX < lastLocX → per-stop (right && arm)', () => {

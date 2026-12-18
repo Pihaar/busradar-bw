@@ -1,4 +1,4 @@
-/* Busradar BW — Night Operations Design System */
+/* Busradar DE — Night Operations Design System */
 
 /* === FONTS === */
 @font-face {
@@ -387,6 +387,14 @@ html, body {
   animation: pulse-dot 2s ease-in-out infinite;
 }
 
+.status-warning {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--color-delayed);
+}
+
 .filter-chip {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -595,6 +603,74 @@ html, body {
   transform: scale(calc(var(--marker-scale, 1) * 1.4));
   z-index: 10 !important;
 }
+
+/* === TRAIN MARKERS (A2: rounded square, line text only) === */
+.train-marker-wrapper {
+  background: none !important;
+  border: none !important;
+}
+
+.train-marker {
+  width: 32px;
+  height: 32px;
+  padding: 0 2px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 600;
+  color: var(--bg-primary);
+  cursor: pointer;
+  transform: scale(var(--marker-scale, 1));
+  transform-origin: center;
+  transition: transform var(--transition-fast), box-shadow var(--transition-normal);
+  position: relative;
+}
+
+.train-marker--long {
+  font-size: 6.5px;
+  letter-spacing: -0.02em;
+}
+
+.train-marker__line {
+  position: relative;
+  z-index: 1;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  max-width: 28px;
+  overflow: hidden;
+  text-overflow: clip;
+  font-size: inherit;
+}
+
+.train-marker__arrow {
+  position: absolute;
+  top: -9px;
+  left: 50%;
+  margin-left: -5px;
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 10px solid currentcolor;
+  transform-origin: 5px 25px;
+  z-index: 0;
+}
+
+.train-marker--ontime { background: var(--color-ontime); box-shadow: var(--glow-ontime); color: var(--bg-primary); }
+.train-marker--delayed { background: var(--color-delayed); box-shadow: var(--glow-delayed); color: var(--bg-primary); }
+.train-marker--major-delay { background: var(--color-major-delay); box-shadow: var(--glow-major); color: var(--bg-primary); }
+.train-marker--early { background: var(--color-early); box-shadow: var(--glow-early); color: var(--bg-primary); }
+.train-marker--nodata { background: var(--color-nodata); box-shadow: none; color: var(--bg-primary); }
+
+.train-marker--ontime .train-marker__arrow { border-bottom-color: var(--color-ontime); }
+.train-marker--delayed .train-marker__arrow { border-bottom-color: var(--color-delayed); }
+.train-marker--major-delay .train-marker__arrow { border-bottom-color: var(--color-major-delay); }
+.train-marker--early .train-marker__arrow { border-bottom-color: var(--color-early); }
+.train-marker--nodata .train-marker__arrow { border-bottom-color: var(--color-nodata); }
 
 @keyframes pulse-dot {
   0%, 100% { opacity: 1; }
@@ -1029,12 +1105,35 @@ html, body {
 }
 .journey-msg-text { flex: 1; }
 
+.journey-msg-banner--cancelled {
+  background: rgb(255 87 87 / 8%);
+  border-left-color: var(--color-major-delay);
+}
+
 .stop-msg {
   margin-top: 4px;
   font-size: 11px;
   line-height: 1.4;
   color: var(--text-secondary);
 }
+
+.stop-item--cancelled .stop-name {
+  text-decoration: line-through;
+  color: var(--text-secondary);
+}
+
+.stop-item--cancelled .stop-times {
+  opacity: 0.55;
+}
+
+.stop-status {
+  margin-top: 2px;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.stop-status--cancelled { color: var(--color-major-delay); }
+.stop-status--additional { color: var(--color-delayed); }
 
 /* === LOADING / EMPTY STATES === */
 .load-more-item {
@@ -1216,6 +1315,68 @@ html, body {
   line-height: 1.4;
 }
 .settings-group { margin-bottom: 10px; }
+
+.settings-providers {
+  margin-bottom: 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+}
+
+.settings-providers summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.settings-providers summary::-webkit-details-marker { display: none; }
+
+.settings-providers summary::before {
+  content: '▸';
+  color: var(--text-muted);
+}
+
+.settings-providers[open] summary::before { content: '▾'; }
+
+.provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+}
+
+.provider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.provider-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.provider-label { line-height: 1.2; }
+
+.provider-status {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-delayed);
+  white-space: nowrap;
+}
+
+.provider-row--warning .provider-label { color: var(--color-delayed); }
 
 .settings-label {
   font-family: var(--font-mono);
@@ -1437,6 +1598,10 @@ html, body {
 [data-theme="light"] .route-passed { stroke: #94a3b8; }
 [data-theme="light"] .route-remain { stroke: #059688; }
 [data-theme="light"] .settings-opt:hover { border-color: rgb(0 0 0 / 20%); color: var(--text-primary); }
+[data-theme="light"] .train-marker--ontime { background: var(--color-ontime); color: #fff; }
+[data-theme="light"] .train-marker--delayed { background: var(--color-delayed); color: #fff; }
+[data-theme="light"] .train-marker--major-delay { background: var(--color-major-delay); color: #fff; }
+[data-theme="light"] .train-marker--early { background: var(--color-early); color: #fff; }
 [data-theme="light"] .bus-marker--ontime { background: var(--color-ontime); color: #fff; }
 [data-theme="light"] .bus-marker--delayed { background: var(--color-delayed); color: #fff; }
 [data-theme="light"] .bus-marker--major-delay { background: var(--color-major-delay); color: #fff; }

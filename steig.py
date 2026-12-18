@@ -1,5 +1,5 @@
 """
-Busradar BW — per-departure Steig (platform) resolution for multi-platform
+Busradar DE — per-departure Steig (platform) resolution for multi-platform
 "Drehscheibe" stops.
 
 Some stops split into two physical Bussteige that sit at (almost) the same

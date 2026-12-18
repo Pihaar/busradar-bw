@@ -11,6 +11,10 @@ export var SSE_BOARD_DUR = 120;
 export var state = {
   map: null,
   vehicles: new Map(),
+  trains: new Map(),
+  trainsEnabled: false,
+  trainsUntil: 0,
+  trainLayer: null,
   allStops: new Map(),
   stopLayer: null,
   selectedJid: null,
@@ -333,6 +337,14 @@ export function parseZoom(val) {
 // already know about — `Set` for O(1) lookup so the list can grow with
 // future HAFAS rotations without slowing the per-message check.
 var HAFAS_IGNORE_CODES = new Set(['ae', 'au', 'az', 'ai', 'ac', 'ib', 'ic', 'ad', 'ii', 'ij']);
+// HAFAS type "I" is internal metadata, not a disruption message. These three
+// codes carry data worth showing to the user; prefixing them with their
+// meaning keeps the raw value out of the banner as an unexplained number.
+var HAFAS_INTERNAL_LABELS = {
+  rt: 'hafas_train_number',
+  fd: 'hafas_vehicle_run',
+  ka: 'hafas_course_section',
+};
 var HAFAS_IGNORE_TEXT_PATTERNS = [
   /^Fahrtart\s/i, // Internal classification codes (L, X, LS, LM, …)
   /\bin\s*mm\b/i, // Vehicle dimensions in millimetres
@@ -374,6 +386,13 @@ export function extractHafasMessages(common, msgL, stopL) {
         .trim()
         .slice(0, 500);
       if (_hafasShouldIgnoreText(text)) continue;
+      var internalLabel = HAFAS_INTERNAL_LABELS[code];
+      if (internalLabel) {
+        text = t(internalLabel) + ': ' + text;
+      } else if (String(rem.type || '').toUpperCase() === 'I') {
+        // Other internal metadata has no user-facing meaning.
+        continue;
+      }
     } else if (msg.type === 'HIM') {
       var himL = (common && common.himL) || [];
       var him = himL[msg.himX];
@@ -416,6 +435,41 @@ export function extractHafasMessages(common, msgL, stopL) {
   return { journeyLevel: journeyLevel, perStopByLocX: perStopByLocX };
 }
 
+// Names of stops HAFAS marks as cancelled or added, deduplicated in journey
+// order. HAFAS models a changed stop as a cancelled scheduled stop plus an
+// added replacement, so the same name can appear in both lists.
+export function summarizeStopChanges(common, stopL) {
+  var locL = (common && common.locL) || [];
+  var cancelled = [];
+  var additional = [];
+  var replaced = [];
+  var seenCancelled = Object.create(null);
+  var seenAdditional = Object.create(null);
+  (stopL || []).forEach(function (stop) {
+    if (!stop) return;
+    var loc =
+      stop.locX != null && stop.locX >= 0 && stop.locX < locL.length ? locL[stop.locX] : null;
+    var name = loc && loc.name ? String(loc.name).trim() : '';
+    if (!name) return;
+    if ((stop.dCncl || stop.aCncl || stop.isCncl) && !seenCancelled[name]) {
+      seenCancelled[name] = true;
+      cancelled.push(name);
+    }
+    if (stop.isAdd && !seenAdditional[name]) {
+      seenAdditional[name] = true;
+      additional.push(name);
+    }
+  });
+  var additionalSet = Object.create(null);
+  additional.forEach(function (name) {
+    additionalSet[name] = true;
+  });
+  cancelled.forEach(function (name) {
+    if (additionalSet[name]) replaced.push(name);
+  });
+  return { cancelled: cancelled, additional: additional, replaced: replaced };
+}
+
 // === SETTINGS ===
 export var SETTINGS_KEY = 'busradar_settings_v1';
 export var settings = {
@@ -425,8 +479,12 @@ export var settings = {
     posMode: 'CALC',
     lang: 'de',
     showLocation: false,
+    disabledProviders: [],
   },
   current: null,
+  providers: [],
+  feedHealth: {},
+  _onProvidersChanged: null,
   _saveTimer: null,
   _userInterpolation: true,
   // Monotonic counter bumped by every showLocation toggle. The async
@@ -480,6 +538,15 @@ export var settings = {
       }
       if (typeof parsed.showLocation === 'boolean') {
         validated.showLocation = parsed.showLocation;
+      }
+      if (Array.isArray(parsed.disabledProviders)) {
+        var disabled = [];
+        parsed.disabledProviders.forEach(function (id) {
+          if (typeof id === 'string' && id && id.length <= 200 && disabled.indexOf(id) < 0) {
+            disabled.push(id);
+          }
+        });
+        validated.disabledProviders = disabled;
       }
       return validated;
     } catch (e) {
@@ -539,6 +606,144 @@ export var settings = {
     });
   },
 
+  renderProviders: function () {
+    var details = document.getElementById('setting-providers');
+    var list = document.getElementById('provider-list');
+    if (!details || !list) return;
+    if (!this.providers.length) {
+      details.hidden = true;
+      list.replaceChildren();
+      return;
+    }
+    details.hidden = false;
+    list.replaceChildren();
+    var self = this;
+    var disabled = (this.current && this.current.disabledProviders) || [];
+    this.providers.forEach(function (provider) {
+      var row = document.createElement('label');
+      row.className = 'provider-row';
+      row.setAttribute('data-provider-id', provider.id);
+      var input = document.createElement('input');
+      input.type = 'checkbox';
+      input.className = 'provider-checkbox';
+      input.checked = disabled.indexOf(provider.id) < 0;
+      input.setAttribute('aria-label', provider.label || provider.id);
+      input.addEventListener('change', function () {
+        self.setProviderEnabled(provider.id, input.checked);
+      });
+      var label = document.createElement('span');
+      label.className = 'provider-label';
+      label.textContent = provider.label || provider.id;
+      var status = document.createElement('span');
+      status.className = 'provider-status';
+      status.hidden = true;
+      row.appendChild(input);
+      row.appendChild(label);
+      row.appendChild(status);
+      list.appendChild(row);
+    });
+    this._renderProviderStatus();
+  },
+
+  updateFeedHealth: function (feeds) {
+    if (!Array.isArray(feeds)) return;
+    var map = {};
+    feeds.forEach(function (feed) {
+      if (feed && typeof feed.id === 'string' && feed.id) map[feed.id] = feed;
+    });
+    this.feedHealth = map;
+    this._renderProviderStatus();
+  },
+
+  _feedIsWarning: function (feed) {
+    return (
+      !!feed && (feed.status === 'stale' || feed.status === 'no_live' || feed.status === 'error')
+    );
+  },
+
+  _renderProviderStatus: function () {
+    var list = document.getElementById('provider-list');
+    if (!list) return;
+    var rows = list.querySelectorAll('.provider-row');
+    var self = this;
+    rows.forEach(function (row) {
+      var id = row.getAttribute('data-provider-id') || '';
+      var feed = self.feedHealth[id];
+      var statusEl = row.querySelector('.provider-status');
+      var warning = self._feedIsWarning(feed);
+      row.classList.toggle('provider-row--warning', warning);
+      if (!statusEl) return;
+      statusEl.hidden = !warning;
+      if (!warning) {
+        statusEl.textContent = '';
+        statusEl.removeAttribute('title');
+        return;
+      }
+      var statusKey =
+        feed.status === 'stale'
+          ? 'feed_stale'
+          : feed.status === 'error'
+            ? 'feed_error'
+            : 'feed_no_live';
+      statusEl.textContent = '⚠ ' + t(statusKey);
+      statusEl.title = feed.lastRealtime
+        ? t('feed_last_live', {
+            time: new Date(feed.lastRealtime * 1000).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            }),
+          })
+        : '';
+    });
+  },
+
+  getFeedWarnings: function () {
+    var self = this;
+    var enabled = this._enabledSourceIds();
+    var out = [];
+    var seen = Object.create(null);
+    function add(feed, fallbackLabel) {
+      if (!self._feedIsWarning(feed) || seen[feed.id]) return;
+      seen[feed.id] = true;
+      out.push(feed.label || fallbackLabel || feed.id);
+    }
+    if (this.providers.length) {
+      this.providers.forEach(function (provider) {
+        if (enabled !== null && enabled.indexOf(provider.id) < 0) return;
+        add(self.feedHealth[provider.id] || provider, provider.label);
+      });
+    } else {
+      Object.keys(this.feedHealth).forEach(function (id) {
+        add(self.feedHealth[id]);
+      });
+    }
+    return out;
+  },
+
+  setProviderEnabled: function (id, enabled) {
+    if (!id || !this.current) return;
+    var disabled = (this.current.disabledProviders || []).slice();
+    var idx = disabled.indexOf(id);
+    if (!enabled && idx < 0) disabled.push(id);
+    if (enabled && idx >= 0) disabled.splice(idx, 1);
+    this.current.disabledProviders = disabled;
+    this._save();
+    if (typeof this._onProvidersChanged === 'function') this._onProvidersChanged();
+  },
+
+  // null means "provider list not loaded yet" → server defaults to all sources.
+  _enabledSourceIds: function () {
+    if (!this.providers.length) return null;
+    var disabled = (this.current && this.current.disabledProviders) || [];
+    return this.providers
+      .filter(function (provider) {
+        return disabled.indexOf(provider.id) < 0;
+      })
+      .map(function (provider) {
+        return provider.id;
+      });
+  },
+
   _updateHint: function () {
     var hint = document.getElementById('settings-hint');
     if (!state.map) {
@@ -567,6 +772,20 @@ export var settings = {
       group.setAttribute('aria-disabled', String(disable));
       group.classList.toggle('settings-options--disabled', disable);
       group.querySelectorAll('.settings-opt').forEach(function (btn) {
+        if (disable) {
+          btn.setAttribute('disabled', '');
+          btn.setAttribute('tabindex', '-1');
+        } else {
+          btn.removeAttribute('disabled');
+          btn.removeAttribute('tabindex');
+        }
+      });
+    }
+    var trainGroup = document.getElementById('setting-trains');
+    if (trainGroup) {
+      trainGroup.setAttribute('aria-disabled', String(disable));
+      trainGroup.classList.toggle('settings-options--disabled', disable);
+      trainGroup.querySelectorAll('.settings-opt').forEach(function (btn) {
         if (disable) {
           btn.setAttribute('disabled', '');
           btn.setAttribute('tabindex', '-1');

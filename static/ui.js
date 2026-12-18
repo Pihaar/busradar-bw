@@ -14,11 +14,18 @@ import {
   getDelayClass,
   getDelayText,
   extractHafasMessages,
+  summarizeStopChanges,
   SSE_BOARD_DUR,
 } from './state.js';
 import { api, urlState, trackedFetch } from './api.js';
 import { markers, stopsLayer } from './map.js';
 import { announce } from './status.js';
+
+function providerAllows(source) {
+  if (!source) return true;
+  var enabled = settings._enabledSourceIds();
+  return enabled === null || enabled.indexOf(source) >= 0;
+}
 
 // === STATIONBOARD RECONCILE + PAGINATION (pure helpers) ===
 // The full-day board is fetched once and paginated client-side; the 2h SSE push
@@ -1026,12 +1033,33 @@ export var ui = {
     }
 
     var msgs = extractHafasMessages(common, journey.msgL, stopL);
-    if (msgs.journeyLevel.length > 0) {
+    var stopChanges = summarizeStopChanges(common, stopL);
+    var banners = msgs.journeyLevel.slice();
+    var replacedSet = Object.create(null);
+    stopChanges.replaced.forEach(function (name) {
+      replacedSet[name] = true;
+    });
+    var omittedStops = stopChanges.cancelled.filter(function (name) {
+      return !replacedSet[name];
+    });
+    if (omittedStops.length > 0) {
+      banners.push({
+        text: t('journey_cancelled_stops', { stops: omittedStops.join(', ') }),
+        kind: 'cancelled',
+      });
+    }
+    if (stopChanges.replaced.length > 0) {
+      banners.push({
+        text: t('journey_changed_stops', { stops: stopChanges.replaced.join(', ') }),
+        kind: 'changed',
+      });
+    }
+    if (banners.length > 0) {
       var msgContainer = document.createElement('div');
       msgContainer.className = 'journey-msg-container';
-      msgs.journeyLevel.forEach(function (m) {
+      banners.forEach(function (m) {
         var div = document.createElement('div');
-        div.className = 'journey-msg-banner';
+        div.className = 'journey-msg-banner' + (m.kind ? ' journey-msg-banner--' + m.kind : '');
         var span = document.createElement('span');
         span.className = 'journey-msg-text';
         span.textContent = m.text;
@@ -1049,8 +1077,14 @@ export var ui = {
       var locIdx = stop.locX != null ? stop.locX : -1;
       var loc = locIdx >= 0 && locIdx < locL.length ? locL[locIdx] : {};
 
+      var isCancelled = !!(stop.dCncl || stop.aCncl || stop.isCncl);
+      var isAdditional = !!stop.isAdd;
+
       var li = document.createElement('li');
-      li.className = 'stop-item';
+      li.className =
+        'stop-item' +
+        (isCancelled ? ' stop-item--cancelled' : '') +
+        (isAdditional ? ' stop-item--additional' : '');
 
       var dot = document.createElement('div');
       dot.className = 'stop-dot';
@@ -1102,6 +1136,14 @@ export var ui = {
 
       info.appendChild(nameEl);
       info.appendChild(timesEl);
+
+      if (isCancelled || isAdditional) {
+        var statusEl = document.createElement('div');
+        statusEl.className =
+          'stop-status ' + (isCancelled ? 'stop-status--cancelled' : 'stop-status--additional');
+        statusEl.textContent = isCancelled ? t('stop_cancelled') : t('stop_additional');
+        info.appendChild(statusEl);
+      }
 
       var stopLocX = stop.locX != null ? stop.locX : -1;
       if (!shownMsgLocX[stopLocX]) {
@@ -2047,7 +2089,12 @@ export var ui = {
     jnyL = jnyL.filter(function (jny) {
       var stb = jny.stbStop || {};
       var time = stb.aTimeS || stb.dTimeS || '';
-      var key = (jny.prodX || 0) + '|' + time + '|' + (jny.dirTxt || '');
+      // JID is the journey identity: distinct buses can share line, time, and
+      // direction (e.g. five simultaneous school services). Only exact
+      // duplicate pushes collapse; rows without a JID keep the legacy key.
+      var key = jny.jid
+        ? 'J:' + jny.jid + '|' + time
+        : (jny.prodX || 0) + '|' + time + '|' + (jny.dirTxt || '');
       if (seenKeys[key]) return false;
       seenKeys[key] = true;
       return true;
@@ -2181,7 +2228,10 @@ export var ui = {
     jnyL = jnyL.filter(function (jny) {
       var stb = jny.stbStop || {};
       var time = stb.dTimeS || stb.aTimeS || '';
-      var key = (jny.prodX || 0) + '|' + time + '|' + (jny.dirTxt || '');
+      // See renderArrivals: JID keeps simultaneous same-line journeys apart.
+      var key = jny.jid
+        ? 'J:' + jny.jid + '|' + time
+        : (jny.prodX || 0) + '|' + time + '|' + (jny.dirTxt || '');
       if (seenKeys[key]) return false;
       seenKeys[key] = true;
       return true;
@@ -2813,6 +2863,7 @@ export var search = {
     var localLines = [];
     state.vehicles.forEach(function (entry) {
       var v = entry.data;
+      if (!providerAllows(v.source)) return;
       if (v.line.toLowerCase() === queryLower || matchesQuery(v.lineFull) || matchesQuery(v.line)) {
         localLines.push({ type: 'line', vehicle: v });
       }
@@ -2821,6 +2872,7 @@ export var search = {
     var localStops = [];
     state.allStops.forEach(function (entry) {
       var s = entry.data;
+      if (!providerAllows(s.source)) return;
       if (matchesQuery(s.name)) {
         localStops.push({ type: 'stop', stop: s, score: matchScore(s.name) });
       }
@@ -2872,9 +2924,13 @@ export var search = {
         })
         .then(function (data) {
           if (!data || self._searchSeq !== searchId) return;
-          self._asyncLines = (data.vehicles || []).map(function (v) {
-            return { type: 'line', vehicle: v, remote: true };
-          });
+          self._asyncLines = (data.vehicles || [])
+            .filter(function (v) {
+              return providerAllows(v.source);
+            })
+            .map(function (v) {
+              return { type: 'line', vehicle: v, remote: true };
+            });
           self._renderCombined();
         })
         .catch(function () {});
@@ -2904,6 +2960,7 @@ export var search = {
         });
         self._asyncStops = (data.results || [])
           .filter(function (s) {
+            if (!providerAllows(s.source)) return false;
             if (seen.has(s.extId)) return false;
             var coordKey = s.name + '|' + s.lat + '|' + s.lon;
             if (seenCoords.has(coordKey)) return false;

@@ -542,12 +542,132 @@ export function removeUserLocationMarker() {
   }
 }
 
+function _cancelMarkerAnim(entry) {
+  if (entry && entry._animFrame) {
+    cancelAnimationFrame(entry._animFrame);
+    entry._animFrame = null;
+  }
+}
+
+// Provider selection also hides stops/search entries from a disabled source.
+// Sources without a tag (legacy cache / HAFAS stop payloads) stay visible.
+export function providerAllows(source) {
+  if (!source) return true;
+  var enabled = settings._enabledSourceIds();
+  return enabled === null || enabled.indexOf(source) >= 0;
+}
+
 // === STOPS LAYER ===
 var STOPS_CACHE_KEY = 'busradar_stops_v2';
 var STOPS_CACHE_TTL = 24 * 60 * 60 * 1000;
 
+export var trainMarkers = {
+  _ensureLayer: function () {
+    if (!state.trainLayer && state.map) {
+      state.trainLayer = L.layerGroup().addTo(state.map);
+    }
+    return state.trainLayer;
+  },
+
+  createIcon: function (train) {
+    var delayClass = getDelayClass(train.delay);
+    var line = train.line == null ? '' : String(train.line);
+    var div = document.createElement('div');
+    div.className = 'train-marker train-marker--' + delayClass;
+    if (line.length >= 7) div.classList.add('train-marker--long');
+    if (train._bearing != null) {
+      var arrow = document.createElement('span');
+      arrow.className = 'train-marker__arrow';
+      arrow.style.transform = 'rotate(' + train._bearing + 'deg)';
+      div.appendChild(arrow);
+    }
+    var lineSpan = document.createElement('span');
+    lineSpan.className = 'train-marker__line';
+    lineSpan.textContent = line;
+    lineSpan.title = line;
+    div.appendChild(lineSpan);
+    return L.divIcon({
+      html: div.outerHTML,
+      className: 'train-marker-wrapper',
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
+    });
+  },
+
+  updateAll: function (trains) {
+    var self = this;
+    var layer = this._ensureLayer();
+    if (!layer) return;
+    var bounds = state.map ? state.map.getBounds() : null;
+    var swLat = bounds ? bounds.getSouth() : -Infinity;
+    var neLat = bounds ? bounds.getNorth() : Infinity;
+    var swLon = bounds ? bounds.getWest() : -Infinity;
+    var neLon = bounds ? bounds.getEast() : Infinity;
+    function inBbox(lat, lon) {
+      return lat >= swLat && lat <= neLat && lon >= swLon && lon <= neLon;
+    }
+    var seen = new Set();
+    trains.forEach(function (train) {
+      if (!train.jid || train.lat == null || train.lon == null) return;
+      seen.add(train.jid);
+      var existing = state.trains.get(train.jid);
+      if (!inBbox(train.lat, train.lon) && state.selectedJid !== train.jid) {
+        if (existing) {
+          _cancelMarkerAnim(existing);
+          existing.marker.remove();
+          state.trains.delete(train.jid);
+        }
+        return;
+      }
+      if (existing) {
+        var pos = existing.marker.getLatLng();
+        if (pos.lat !== train.lat || pos.lng !== train.lon) {
+          train._bearing = markers.calcBearing(pos.lat, pos.lng, train.lat, train.lon);
+          markers.animateMarker(existing, [train.lat, train.lon]);
+        } else {
+          train._bearing = existing.data._bearing || null;
+        }
+        var oldClass = getDelayClass(existing.data.delay);
+        if (oldClass !== getDelayClass(train.delay) || existing.data.line !== train.line) {
+          existing.marker.setIcon(self.createIcon(train));
+        }
+        existing.data = train;
+      } else {
+        train._bearing = markers.calcInitialBearing(train);
+        var marker = L.marker([train.lat, train.lon], {
+          icon: self.createIcon(train),
+          keyboard: true,
+          alt: 'Zug ' + train.line,
+        }).addTo(layer);
+        marker.on('click', function () {
+          state._userInteractionSeq++;
+          var entry = state.trains.get(train.jid);
+          if (entry) ui.selectJourney(entry.data);
+        });
+        state.trains.set(train.jid, { marker: marker, data: train });
+      }
+    });
+    state.trains.forEach(function (entry, jid) {
+      if (!seen.has(jid)) {
+        _cancelMarkerAnim(entry);
+        entry.marker.remove();
+        state.trains.delete(jid);
+      }
+    });
+  },
+
+  clear: function () {
+    state.trains.forEach(function (entry) {
+      _cancelMarkerAnim(entry);
+      if (entry.marker) entry.marker.remove();
+    });
+    state.trains.clear();
+  },
+};
+
 export var stopsLayer = {
   minZoom: 14,
+  _cacheBuiltAt: null,
 
   init: function () {
     state.stopLayer = L.layerGroup().addTo(state.map);
@@ -575,6 +695,7 @@ export var stopsLayer = {
   },
 
   loadFromCache: function () {
+    stopsLayer._cacheBuiltAt = null;
     try {
       var raw = localStorage.getItem(STOPS_CACHE_KEY);
       if (!raw) return;
@@ -583,10 +704,11 @@ export var stopsLayer = {
         localStorage.removeItem(STOPS_CACHE_KEY);
         return;
       }
+      stopsLayer._cacheBuiltAt = cached.builtAt || null;
       var stops = cached.stops || [];
       stops.forEach(function (stop) {
         if (state.allStops.has(stop.lid)) return;
-        stopsLayer.addStopMarker(stop);
+        stopsLayer.addStopMarker(stop, true);
       });
     } catch (e) {}
   },
@@ -597,12 +719,16 @@ export var stopsLayer = {
       state.allStops.forEach(function (entry) {
         stops.push(entry.data);
       });
-      localStorage.setItem(STOPS_CACHE_KEY, JSON.stringify({ ts: Date.now(), stops: stops }));
+      localStorage.setItem(
+        STOPS_CACHE_KEY,
+        JSON.stringify({ ts: Date.now(), builtAt: stopsLayer._cacheBuiltAt, stops: stops }),
+      );
     } catch (e) {}
   },
 
-  addStopMarker: function (stop) {
+  addStopMarker: function (stop, fromServerCache) {
     if (state.allStops.has(stop.lid)) return;
+    if (!providerAllows(stop.source)) return;
     // Tooltip as a DOM node with textContent, NOT a string: Leaflet renders a
     // string tooltip via innerHTML, which would interpret HTML in the untrusted
     // HAFAS stop name / platform label (stored-XSS surface). A text node can't.
@@ -622,7 +748,60 @@ export var stopsLayer = {
       ui.showStationBoard(stop);
     });
     m.addTo(state.stopLayer);
-    state.allStops.set(stop.lid, { marker: m, data: stop });
+    state.allStops.set(stop.lid, {
+      marker: m,
+      data: stop,
+      _serverCache: !!fromServerCache,
+    });
+  },
+
+  _removeCachedStop: function (lid, entry) {
+    if (entry.marker) entry.marker.remove();
+    state.allStops.delete(lid);
+  },
+
+  _pruneMissingStops: function (lat, lon, radius, serverLids) {
+    var removed = false;
+    state.allStops.forEach(function (entry, lid) {
+      // Only stops that came from the server stops cache are authoritative
+      // snapshots and can disappear when the server rebuilds that cache.
+      if (!entry._serverCache || serverLids.has(lid)) return;
+      var stop = entry.data || {};
+      if (stop.lat == null || stop.lon == null) return;
+      var dlat = (stop.lat - lat) * 111000;
+      var dlon = (stop.lon - lon) * 111000 * Math.cos((lat * Math.PI) / 180);
+      if (Math.sqrt(dlat * dlat + dlon * dlon) > radius) return;
+      stopsLayer._removeCachedStop(lid, entry);
+      removed = true;
+    });
+    return removed;
+  },
+
+  _syncServerCacheVersion: function (builtAt) {
+    if (!builtAt || builtAt === stopsLayer._cacheBuiltAt) return false;
+    stopsLayer._cacheBuiltAt = builtAt;
+    state.allStops.forEach(function (entry, lid) {
+      if (!entry._serverCache) return;
+      stopsLayer._removeCachedStop(lid, entry);
+    });
+    return true;
+  },
+
+  reloadForProviders: function () {
+    if (!state.stopLayer) return;
+    state.allStops.forEach(function (entry) {
+      if (entry.marker) entry.marker.remove();
+    });
+    state.allStops.clear();
+    this._lastKey = null;
+    this._lastFetch = 0;
+    this.loadFromCache();
+    if (state.map && state.map.getZoom() >= this.minZoom) {
+      var center = state.map.getCenter();
+      var bounds = state.map.getBounds();
+      var radius = Math.round(center.distanceTo(bounds.getNorthEast()));
+      this.loadAll(center.lat, center.lng, Math.min(radius, 20000));
+    }
   },
 
   loadAll: function (lat, lon, radius) {
@@ -632,17 +811,24 @@ export var stopsLayer = {
     if (this._lastKey === key && this._lastFetch && now - this._lastFetch < 30000) return;
     this._lastFetch = now;
     this._lastKey = key;
+    var r = radius || 5000;
     api
-      .getStops(lat, lon, radius || 5000)
+      .getStops(lat, lon, r)
       .then(function (data) {
         var stops = data.stops || [];
+        var versionChanged = stopsLayer._syncServerCacheVersion(data.builtAt);
+        var serverLids = new Set();
+        stops.forEach(function (stop) {
+          serverLids.add(stop.lid);
+        });
         var added = false;
         stops.forEach(function (stop) {
           if (state.allStops.has(stop.lid)) return;
-          stopsLayer.addStopMarker(stop);
+          stopsLayer.addStopMarker(stop, true);
           added = true;
         });
-        if (added) stopsLayer.saveToCache();
+        var removed = stopsLayer._pruneMissingStops(lat, lon, r, serverLids);
+        if (added || removed || versionChanged) stopsLayer.saveToCache();
       })
       .catch(function () {});
   },
@@ -654,6 +840,8 @@ export var stopsLayer = {
       v.stops.forEach(function (s) {
         if (!s.lid || s.lat === 0 || s.lon === 0) return;
         if (state.allStops.has(s.lid)) return;
+        if (!s.source) s.source = v.source;
+        if (!providerAllows(s.source)) return;
         stopsLayer.addStopMarker(s);
         added = true;
       });
@@ -721,7 +909,12 @@ export var markers = {
   },
 
   animateMarker: function (entry, targetLatLng) {
-    if (!settings.current.interpolation || state.map.getZoom() < CONFIG.zoomThresholdNoAnimation) {
+    if (
+      !settings.current ||
+      !settings.current.interpolation ||
+      !state.map ||
+      state.map.getZoom() < CONFIG.zoomThresholdNoAnimation
+    ) {
       entry.marker.setLatLng(targetLatLng);
       return;
     }

@@ -58,6 +58,7 @@ const statusMock = {
   showPersistentError: vi.fn(),
   clearPersistentError: vi.fn(),
   announce: vi.fn(),
+  updateFeedWarning: vi.fn(),
   formatStatusText: vi.fn(() => 'status-text-formatted'),
 };
 vi.mock('../../static/status.js', () => statusMock);

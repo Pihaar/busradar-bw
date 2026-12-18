@@ -1,5 +1,5 @@
 """
-Busradar BW — Rate-limited audit logging.
+Busradar DE — Rate-limited audit logging.
 
 Suppresses repeat warnings for the same (reason, ip-hash) tuple within
 AUDIT_RATE seconds, and caps the dict size to keep a scanner rotating IPs

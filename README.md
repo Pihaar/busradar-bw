@@ -1,6 +1,6 @@
-# Busradar BW
+# Busradar DE
 
-Live-Bustracker für Baden-Württemberg als Ersatz für die eingestellte "DB Busradar Baden-Württemberg" App.
+Live-Bustracker für Busse und Züge in Deutschland – entstanden als Ersatz für die eingestellte "DB Busradar Baden-Württemberg" App.
 
 **Live-Demo:** <https://busradar.pihaar.de/>
 
@@ -10,7 +10,7 @@ Live-Bustracker für Baden-Württemberg als Ersatz für die eingestellte "DB Bus
 # Dependencies installieren
 pip install -r requirements.txt
 
-# Stops-Cache bauen (einmalig, ~50 min für ganz BW)
+# Stops-Cache bauen (einmalig, einige Minuten je nach Quellen)
 python3 stops_builder.py
 
 # Server starten
@@ -26,8 +26,8 @@ python3 -m uvicorn proxy:app --host 0.0.0.0 --port 8000
 - Bus-Interpolation (flüssige Bewegung zwischen Tick-Updates)
 - Tick-aware Cache (synchronisiert auf HAFAS-Update-Tick, vermeidet stale data)
 - Richtungspfeile auf Bus-Markern
-- Haltestellensuche (BW-weit, 11.000+ Stops; reine Ziffern-Eingabe = direkte Stop-ID/extId-Suche)
-- Liniensuche BW-weit (findet Busse auch außerhalb des Viewports)
+- Haltestellensuche (deutschlandweit je nach konfigurierten Quellen; reine Ziffern-Eingabe = direkte Stop-ID/extId-Suche)
+- Liniensuche über die konfigurierten Quellen (findet Busse auch außerhalb des Viewports)
 - Abfahrts-/Ankünftetafel pro Haltestelle mit Bussteig-Zuordnung
 - Steig-genaue Abfahrten an Multi-Steig-"Drehscheibe"-Stops (pro Abfahrt aus den
   JourneyDetails aufgelöst, keine Verallgemeinerung; Hinweis, wenn ein Steig nicht
@@ -75,8 +75,8 @@ busradar-bw/
 ├── steig.py                 # Steig-/Drehscheibe-Config (config-as-code) + per-Abfahrt-Auflösung (#222)
 ├── fanout.py                # Subscriber-Registry + Tick-Fanout (Condition + selection_seq)
 ├── tick.py                  # Tick-Tracker (HAFAS-Update-Detection)
-├── stops_builder.py         # BW-weiter Stops-Cache-Builder
-├── stops_cache.json         # 11.000+ Stops (täglich neu gebaut)
+├── stops_builder.py         # Stops-Cache-Builder (konfigurierte Quellen)
+├── stops_cache.json         # Stops-Cache (alle konfigurierten Quellen, automatisch gebaut)
 ├── line_analyze.py          # Verspätungs-Analyzer für gesammelte Tracking-Daten
 ├── line_logger.py           # Per-Fahrt JSONL-Logger (auf Wunsch reaktivierbar)
 ├── requirements.txt         # Python deps (fastapi, uvicorn, httpx, pydantic v2)
@@ -118,7 +118,7 @@ werden sie via esbuild zu einer minifizierten `init.js` gebündelt und nur diese
 | `/api/stationboard` | POST | Abfahrten/Ankünfte (Click-Time, ARR über tab-switch) |
 | `/api/stops` | GET | Haltestellen im Radius (aus Cache) |
 | `/api/search` | GET | Haltestellensuche im lokalen Stops-Cache (Name-Match; reine Ziffern-Query = Stop-ID/extId-Lookup) (q, lat, lon) |
-| `/api/line_search` | GET | BW-weite Liniensuche (q) |
+| `/api/line_search` | GET | Liniensuche über die konfigurierten Quellen (q) |
 | `/api/health` | GET | Server-Status, Tick-Calibrator, Steig-Auflösungsstatistik, `stops_rebuilding` |
 
 ## Sicherheit

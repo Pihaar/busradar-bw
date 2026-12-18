@@ -86,6 +86,30 @@ class TestBuildEnvelope:
         assert env["ver"] == hafas.VER
         assert env["svcReqL"] == [{"meth": "JourneyGeoPos", "req": {"ring": {}}}]
 
+    def test_explicit_source_overrides_primary(self):
+        source = {
+            "id": "rmv",
+            "endpoint": "https://rmv.example/m",
+            "aid": "R-AID",
+            "client": {"type": "WEB", "id": "RMV", "name": "webapp"},
+            "ext": "RMV.1",
+            "ver": "1.18",
+        }
+        env = _build_hafas_envelope("JourneyGeoPos", {"ring": {}}, source=source)
+        assert env["auth"]["aid"] == "R-AID"
+        assert env["client"]["id"] == "RMV"
+        assert env["ext"] == "RMV.1"
+        assert env["ver"] == "1.18"
+
+    def test_absent_ext_and_ver_are_omitted(self):
+        source = {"aid": "S", "client": {"id": "ZPS-SAAR"}, "ver": "1.21"}
+        env = _build_hafas_envelope("M", {}, source=source)
+        assert "ext" not in env
+        assert env["ver"] == "1.21"
+        source = {"aid": "S", "client": {"id": "ZPS-SAAR"}}
+        env = _build_hafas_envelope("M", {}, source=source)
+        assert "ext" not in env and "ver" not in env
+
 
 class TestConfigDriven:
     """The HAFAS connection values are now sourced from busradar_config (env),
@@ -114,7 +138,7 @@ class TestConfigDriven:
         env = _build_hafas_envelope("M", {"x": 1})
         assert env["auth"]["aid"] == ""
         assert env["client"] == {"type": "AND", "id": "", "v": "", "name": ""}
-        assert env["ext"] == "" and env["ver"] == ""
+        assert "ext" not in env and "ver" not in env
 
     @pytest.mark.asyncio
     async def test_hafas_call_not_configured(self, monkeypatch):
@@ -207,6 +231,58 @@ def _resp(json_body):
     r.raise_for_status = MagicMock()
     r.json.return_value = json_body
     return r
+
+
+class TestSourceBreakers:
+    def setup_method(self):
+        hafas._source_breakers.clear()
+
+    def teardown_method(self):
+        hafas._source_breakers.clear()
+
+    def test_none_and_unconfigured_use_global_breaker(self):
+        assert hafas._breaker_for(None) is hafas.breaker
+        assert hafas._breaker_for({}) is hafas.breaker
+
+    def test_primary_source_uses_global_breaker(self):
+        primary = busradar_config.primary_source()
+        assert hafas._breaker_for(primary) is hafas.breaker
+
+    def test_other_source_gets_own_stable_breaker(self):
+        source = {"id": "rmv", "endpoint": "https://rmv.example/m"}
+        first = hafas._breaker_for(source)
+        assert first is not hafas.breaker
+        assert hafas._breaker_for(source) is first
+        other = hafas._breaker_for({"id": "saar", "endpoint": "https://saar.example/m"})
+        assert other is not first
+
+    @pytest.mark.asyncio
+    async def test_explicit_source_uses_source_envelope_and_breaker(self):
+        source = {
+            "id": "rmv",
+            "endpoint": "https://rmv.example/m",
+            "aid": "R-AID",
+            "client": {"type": "WEB", "id": "RMV", "name": "webapp"},
+            "ext": "RMV.1",
+            "ver": "1.18",
+        }
+        body = {"err": "OK", "svcResL": [{"err": "OK", "res": {"jnyL": [1]}}]}
+        app = _mock_app(_resp(body))
+        out = await _hafas_call_via_app(app, "JourneyGeoPos", {}, source=source)
+        assert out == {"jnyL": [1]}
+        sent = app.state.client.post.call_args
+        assert sent.args[0] == "https://rmv.example/m"
+        assert sent.kwargs["json"]["auth"]["aid"] == "R-AID"
+        assert sent.kwargs["json"]["ext"] == "RMV.1"
+
+    @pytest.mark.asyncio
+    async def test_source_failure_does_not_trip_global_breaker(self):
+        source = {"id": "rmv", "endpoint": "https://rmv.example/m", "aid": "R"}
+        app = _mock_app(exc=httpx.TimeoutException("slow"))
+        out = await _hafas_call_via_app(app, "JourneyGeoPos", {}, source=source)
+        assert out["error"] == "upstream_timeout"
+        assert hafas.breaker.failures == 0
+        assert hafas._breaker_for(source).failures == 1
 
 
 class TestHafasCallViaApp:

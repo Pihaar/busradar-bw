@@ -270,15 +270,30 @@ describe('renderArrivals / renderDepartures empty-state edges', () => {
     expect(ui.departureList.querySelector('.empty-state')).not.toBeNull();
   });
 
-  it('ARR dedups entries with identical line/time/direction', () => {
+  it('ARR keeps distinct JIDs with identical line/time/direction', () => {
+    const same = {
+      common: { prodL: [{ nameS: '721' }], locL: [] },
+      jnyL: [
+        { jid: 'a', prodX: 0, dirTxt: 'HD', stbStop: { aTimeS: '120000' } },
+        { jid: 'b', prodX: 0, dirTxt: 'HD', stbStop: { aTimeS: '120000' } },
+      ],
+    };
+    state._stationArrData = same;
+    ui.renderArrivals(same, null);
+    expect(document.getElementById('arrival-list').querySelectorAll('.departure-item').length).toBe(
+      2,
+    );
+  });
+
+  it('ARR dedups an exact duplicate JID/time entry', () => {
     const dup = {
       common: { prodL: [{ nameS: '721' }], locL: [] },
       jnyL: [
         { jid: 'a', prodX: 0, dirTxt: 'HD', stbStop: { aTimeS: '120000' } },
-        { jid: 'b', prodX: 0, dirTxt: 'HD', stbStop: { aTimeS: '120000' } }, // dup → dropped
+        { jid: 'a', prodX: 0, dirTxt: 'HD', stbStop: { aTimeS: '120000' } },
       ],
     };
-    state._stationArrData = dup; // read by the HAFAS-limit hint (length < 50 → no hint)
+    state._stationArrData = dup;
     ui.renderArrivals(dup, null);
     expect(document.getElementById('arrival-list').querySelectorAll('.departure-item').length).toBe(
       1,

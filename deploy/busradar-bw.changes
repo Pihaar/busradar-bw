@@ -1,4 +1,28 @@
 -------------------------------------------------------------------
+Fri Dec 18 23:12:55 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- Multi-source HAFAS support: route bus queries by source coverage
+  (Baden-Württemberg, NRW, RMV, Saarland), merge and deduplicate results
+  across sources, and let users enable or disable individual data
+  providers in the settings. Source-aware JourneyDetails/StationBoard
+  routing, stops search and line search; UI, metadata and docs rebranded
+  as Busradar DE.
+- Feed health: detect stale or missing live data and unreachable
+  upstream sources, show warnings in the provider overview and status
+  bar. Departure boards deduplicate only exact JID+time duplicates;
+  vehicle dedup keeps simultaneous same-source journeys and prefers
+  live data for duplicate JIDs.
+- Optional train layer using db-smartrbl (opt-in, max 30 minutes per
+  client, persisted across reloads, disabled in GPS-only mode).
+  "Nur GPS" uses HAFAS CALC_REPORT: reports keep raw GPS positions,
+  trips without reports are shown as grey calculated positions.
+- Stops cache: content-hash versioning preserves built_at for unchanged
+  data, exposes builtAt to the client and automatically invalidates or
+  prunes outdated client cache entries.
+- Dependency and UI hygiene: dev-toolchain minimatch override update
+  and consistent Busradar DE branding/meta information.
+
+-------------------------------------------------------------------
 Thu Nov  5 11:54:13 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - Map: shared stop links (#stop=...&tab=...) now center the map on the

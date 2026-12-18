@@ -116,6 +116,118 @@ class TestPrimarySource:
         assert cfg.primary_source()["id"] == "nrw"
 
 
+class TestSourceHelpers:
+    def test_bbox_valid_list(self):
+        assert cfg.source_bbox({"bbox": [47.5, 7.5, 49.7, 10.1]}) == (47.5, 7.5, 49.7, 10.1)
+
+    def test_bbox_valid_tuple_with_strings(self):
+        assert cfg.source_bbox({"bbox": ("47.5", "7.5", "49.7", "10.1")}) == (
+            47.5,
+            7.5,
+            49.7,
+            10.1,
+        )
+
+    def test_bbox_missing_or_wrong_shape(self):
+        assert cfg.source_bbox({}) is None
+        assert cfg.source_bbox({"bbox": [1, 2, 3]}) is None
+        assert cfg.source_bbox({"bbox": "1,2,3,4"}) is None
+
+    def test_bbox_non_numeric(self):
+        assert cfg.source_bbox({"bbox": [1, None, 3, 4]}) is None
+        assert cfg.source_bbox({"bbox": ["x", 2, 3, 4]}) is None
+
+    def test_bbox_inverted_or_out_of_range(self):
+        assert cfg.source_bbox({"bbox": [50, 8, 49, 9]}) is None
+        assert cfg.source_bbox({"bbox": [49, 9, 50, 8]}) is None
+        assert cfg.source_bbox({"bbox": [-91, 8, 49, 9]}) is None
+        assert cfg.source_bbox({"bbox": [49, 8, 91, 9]}) is None
+        assert cfg.source_bbox({"bbox": [49, -181, 50, 9]}) is None
+        assert cfg.source_bbox({"bbox": [49, 8, 50, 181]}) is None
+
+    def test_bbox_intersects(self):
+        a = (47.5, 7.0, 50.0, 10.0)
+        assert cfg.bbox_intersects(a, (49.0, 8.0, 51.0, 11.0)) is True
+        assert cfg.bbox_intersects(a, (50.0, 10.0, 51.0, 11.0)) is True
+        assert cfg.bbox_intersects(a, (50.1, 10.1, 51.0, 11.0)) is False
+        assert cfg.bbox_intersects(a, (46.0, 6.0, 47.0, 7.0)) is False
+
+    def test_sources_for_viewport_wildcard_and_bbox(self, monkeypatch):
+        wildcard = {"id": "bw", "endpoint": "https://h.example/b", "aid": "B"}
+        bboxed = {
+            "id": "rmv",
+            "endpoint": "https://h.example/r",
+            "aid": "R",
+            "bbox": [49.0, 7.0, 51.0, 10.0],
+        }
+        _set(monkeypatch, sources=json.dumps([wildcard, bboxed]))
+        assert [s["id"] for s in cfg.sources_for_viewport((49.6, 8.0, 50.0, 9.0))] == [
+            "bw",
+            "rmv",
+        ]
+        assert [s["id"] for s in cfg.sources_for_viewport((52.0, 8.0, 52.5, 9.0))] == ["bw"]
+
+    def test_sources_for_viewport_no_match(self, monkeypatch):
+        only = {
+            "id": "rmv",
+            "endpoint": "https://h.example/r",
+            "aid": "R",
+            "bbox": [49.0, 7.0, 51.0, 10.0],
+        }
+        _set(monkeypatch, sources=json.dumps([only]))
+        assert cfg.sources_for_viewport((52.0, 8.0, 52.5, 9.0)) == []
+
+    def test_sources_for_viewport_empty_config(self, monkeypatch):
+        _set(monkeypatch, sources="[]")
+        assert cfg.sources_for_viewport((49.0, 8.0, 49.5, 9.0)) == []
+
+    def test_bus_filter(self):
+        assert cfg.source_bus_filter({"products": {"bus": 64}}) == "64"
+        assert cfg.source_bus_filter({"products": {"bus": [64, 128]}}) == "192"
+        assert cfg.source_bus_filter({"products": {"bus": True}}) == "32"
+        assert cfg.source_bus_filter({"products": {"bus": 0}}) == "32"
+        assert cfg.source_bus_filter({"products": {"bus": [64, "128"]}}) == "32"
+        assert cfg.source_bus_filter({"products": {"bus": []}}) == "32"
+        assert cfg.source_bus_filter({"products": "nope"}) == "32"
+        assert cfg.source_bus_filter({}) == "32"
+        assert cfg.source_rail_filter({"products": {"rail": [1, 2, 4]}}) == "7"
+        assert cfg.source_rail_filter({}) == "31"
+
+    def test_train_and_bus_sources(self, monkeypatch):
+        bus = {"id": "bw", "endpoint": "https://h.example/b", "aid": "B"}
+        train = {
+            "id": "trains",
+            "role": "trains",
+            "endpoint": "https://h.example/t",
+            "aid": "T",
+            "products": {"rail": 31},
+        }
+        _set(monkeypatch, sources=json.dumps([bus, train]))
+        assert cfg.is_train_source(train) is True
+        assert cfg.is_train_source(bus) is False
+        assert cfg.train_source() == train
+        assert [s["id"] for s in cfg.bus_sources()] == ["bw"]
+        assert [s["id"] for s in cfg.sources_for_viewport((49.0, 8.0, 49.5, 9.0))] == ["bw"]
+        assert [s["id"] for s in cfg.all_sources_for_viewport((49.0, 8.0, 49.5, 9.0))] == [
+            "bw",
+            "trains",
+        ]
+
+    def test_train_source_absent(self, monkeypatch):
+        _set(monkeypatch, sources=json.dumps([_VALID_SOURCE]))
+        assert cfg.train_source() is None
+
+    def test_source_key_and_label(self):
+        assert cfg.source_key({"id": "bw", "endpoint": "https://h.example/b"}) == "bw"
+        assert cfg.source_key({"endpoint": "https://h.example/b"}) == "https://h.example/b"
+        assert cfg.source_label({"id": "bw"}) == "Baden-Württemberg"
+        assert cfg.source_label({"id": "nrw"}) == "Nordrhein-Westfalen"
+        assert cfg.source_label({"id": "custom"}) == "CUSTOM"
+        assert cfg.source_label({"id": "custom", "label": "  Mein Netz  "}) == "Mein Netz"
+        assert cfg.source_label({"id": "custom", "label": "   "}) == "CUSTOM"
+        assert cfg.source_label({}) == "Quelle"
+
+
 class TestLoadMemoization:
     def test_memoized_until_reset(self, monkeypatch):
         _set(monkeypatch, carto="first")

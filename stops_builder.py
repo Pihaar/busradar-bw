@@ -1,14 +1,16 @@
 """
-Busradar BW — Stops Cache Builder
+Busradar DE — Stops Cache Builder
 
-Builds the complete stops cache by querying HAFAS LocGeoPos on a grid
-and discovering all platforms via StationBoard (dur=1440).
-Runs once at startup (if cache is stale) and daily at 3:00.
+Builds the stops cache by querying HAFAS LocGeoPos on a grid: the primary
+source at 5 km, additional configured sources at 10 km. Platforms are
+discovered via StationBoard (dur=1440) for the primary source. Runs once at
+startup (if cache is stale) and daily at 3:00.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -39,17 +41,22 @@ GRID_LAT_MAX = 49.65
 GRID_LON_MIN = 7.55
 GRID_LON_MAX = 10.10
 GRID_STEP_KM = 5
+EXTRA_GRID_STEP_KM = 10
+MAX_EXTRA_GRID_POINTS = 4000
 
 LOG = logging.getLogger("stops_builder")
 
 
 async def _hafas_call(
-    client: httpx.AsyncClient, method: str, req: dict[str, Any]
+    client: httpx.AsyncClient,
+    method: str,
+    req: dict[str, Any],
+    source: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    src = busradar_config.primary_source()
+    src = source if source is not None else busradar_config.primary_source()
     if src is None or not busradar_config.is_valid_endpoint(src.get("endpoint")):
         return None
-    payload = _build_hafas_envelope(method, req)
+    payload = _build_hafas_envelope(method, req, source=src)
     try:
         resp = await client.post(src["endpoint"], json=payload)
         resp.raise_for_status()
@@ -66,7 +73,11 @@ async def _hafas_call(
 
 
 async def _fetch_stops_in_radius(
-    client: httpx.AsyncClient, lat: float, lon: float, radius: int
+    client: httpx.AsyncClient,
+    lat: float,
+    lon: float,
+    radius: int,
+    source: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     req = {
         "ring": {
@@ -76,13 +87,19 @@ async def _fetch_stops_in_radius(
         "getPOIs": False,
         "getStops": True,
     }
-    res = await _hafas_call(client, "LocGeoPos", req)
+    res = (
+        await _hafas_call(client, "LocGeoPos", req)
+        if source is None
+        else await _hafas_call(client, "LocGeoPos", req, source=source)
+    )
     if not res:
         return []
     return cast("list[dict[str, Any]]", res.get("locL", []))
 
 
-async def _discover_platforms(client: httpx.AsyncClient, lid: str) -> list[dict[str, Any]]:
+async def _discover_platforms(
+    client: httpx.AsyncClient, lid: str, source: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     platforms = []
     seen = set()
 
@@ -93,7 +110,11 @@ async def _discover_platforms(client: httpx.AsyncClient, lid: str) -> list[dict[
             "dur": 1440,
             "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "32"}],
         }
-        res = await _hafas_call(client, "StationBoard", req)
+        res = (
+            await _hafas_call(client, "StationBoard", req)
+            if source is None
+            else await _hafas_call(client, "StationBoard", req, source=source)
+        )
         if not res:
             continue
 
@@ -119,7 +140,7 @@ async def _discover_platforms(client: httpx.AsyncClient, lid: str) -> list[dict[
             if crd.get("x", 0) == 0 or crd.get("y", 0) == 0:
                 continue
 
-            gid_l = loc.get("gidL", [])
+            gid_l = loc.get("gidL") or []
             has_physical = any(g.startswith("b×") for g in gid_l)
             if not has_physical:
                 continue
@@ -146,13 +167,15 @@ def _dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return math.sqrt(dlat * dlat + dlon * dlon)
 
 
-def _parse_stop(loc: dict[str, Any]) -> dict[str, Any] | None:
+def _parse_stop(loc: dict[str, Any], require_physical: bool = True) -> dict[str, Any] | None:
     crd = loc.get("crd", {})
     if crd.get("x", 0) == 0 or crd.get("y", 0) == 0:
         return None
-    gid_l = loc.get("gidL", [])
-    has_physical = any(g.startswith("b×") for g in gid_l)
-    if not has_physical:
+    gid_l = loc.get("gidL") or []
+    if require_physical:
+        if not any(g.startswith("b×") for g in gid_l):
+            return None
+    elif loc.get("type") != "S":
         return None
     platform = extract_platform(gid_l)
     return {
@@ -165,16 +188,84 @@ def _parse_stop(loc: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _source_id(source: dict[str, Any]) -> str:
+    return str(source.get("id") or source.get("endpoint") or "")
+
+
+def _stops_content_hash(stops: list[Any]) -> str:
+    """Order-independent hash of the stop records. Only actual stop changes
+    alter this value; build time, timestamps and list order do not."""
+    canonical = sorted(
+        json.dumps(stop, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        for stop in stops
+    )
+    return hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()
+
+
+def _built_at_after_rebuild(
+    previous: dict[str, Any] | None, content_hash: str, now_iso: str
+) -> str:
+    """Keep the previous built_at when the stop content is unchanged. Caches
+    written before content_hash existed are compared via their stored stops."""
+    if previous is None:
+        return now_iso
+    prev_hash = previous.get("content_hash")
+    prev_built = previous.get("built_at")
+    if not isinstance(prev_hash, str):
+        prev_stops = previous.get("stops")
+        if isinstance(prev_stops, list):
+            prev_hash = _stops_content_hash(prev_stops)
+    if isinstance(prev_built, str) and prev_built and prev_hash == content_hash:
+        return prev_built
+    return now_iso
+
+
+def _grid_points(
+    bbox: tuple[float, float, float, float], step_km: float
+) -> list[tuple[float, float]]:
+    """Grid points covering a (south, west, north, east) bbox. Oversized
+    boxes are coarsened so a misconfigured coverage area cannot explode the
+    daily HAFAS call count."""
+    south, west, north, east = bbox
+    step_deg = step_km / 111.0
+    lat_count = int(max(0.0, north - south) / step_deg) + 1
+    lon_count = int(max(0.0, east - west) / step_deg) + 1
+    if lat_count * lon_count > MAX_EXTRA_GRID_POINTS:
+        step_deg *= math.sqrt((lat_count * lon_count) / MAX_EXTRA_GRID_POINTS)
+    points: list[tuple[float, float]] = []
+    lat = south
+    while lat <= north + 1e-9:
+        lon = west
+        while lon <= east + 1e-9:
+            points.append((lat, lon))
+            lon += step_deg
+        lat += step_deg
+    return points
+
+
 async def build_stops_cache() -> dict[str, Any] | None:
     LOG.info("Building stops cache (concurrency=%d)...", HAFAS_CONCURRENCY)
     start = time.time()
+
+    sources = busradar_config.hafas_sources()
+    primary = busradar_config.primary_source()
+    primary_id = _source_id(primary) if primary is not None else ""
+    extra_sources: list[tuple[dict[str, Any], tuple[float, float, float, float]]] = []
+    for src in sources:
+        if busradar_config.is_train_source(src):
+            continue
+        if src is primary or _source_id(src) == primary_id:
+            continue
+        bbox = busradar_config.source_bbox(src)
+        if bbox is not None:
+            extra_sources.append((src, bbox))
 
     async with httpx.AsyncClient(
         timeout=30.0,
         limits=httpx.Limits(
             max_connections=HAFAS_CONCURRENCY, max_keepalive_connections=HAFAS_CONCURRENCY
         ),
-        headers={"Content-Type": "application/json", "User-Agent": "BusradarBW-StopsBuilder/1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "BusradarDE-StopsBuilder/1.0"},
     ) as client:
         sem = asyncio.Semaphore(HAFAS_CONCURRENCY)
 
@@ -184,7 +275,7 @@ async def build_stops_cache() -> dict[str, Any] | None:
 
         all_stops: dict[str, dict[str, Any]] = {}
 
-        # --- Stage 1: Grid scan ---
+        # --- Stage 1: Grid scan (primary source) ---
         step_deg = GRID_STEP_KM / 111.0
         grid_points: list[tuple[float, float]] = []
         lat = GRID_LAT_MIN
@@ -210,6 +301,7 @@ async def build_stops_cache() -> dict[str, Any] | None:
             for loc in cast("list[dict[str, Any]]", r):
                 stop = _parse_stop(loc)
                 if stop and stop["extId"] not in all_stops:
+                    stop["source"] = primary_id
                     all_stops[stop["extId"]] = stop
 
         LOG.info(
@@ -220,14 +312,48 @@ async def build_stops_cache() -> dict[str, Any] | None:
             time.time() - start,
         )
 
-        # --- Stage 2: Platform discovery ---
-        discover_stops = list(all_stops.values())
+        # --- Stage 1b: Grid scan (additional sources, coarser) ---
+        for src, bbox in extra_sources:
+            sid = _source_id(src)
+            points = _grid_points(bbox, EXTRA_GRID_STEP_KM)
+            extra_results = await asyncio.gather(
+                *[
+                    _bounded(
+                        _fetch_stops_in_radius(
+                            client, la, lo, int(EXTRA_GRID_STEP_KM * 1000), source=src
+                        )
+                    )
+                    for la, lo in points
+                ],
+                return_exceptions=True,
+            )
+            for r in extra_results:
+                if isinstance(r, Exception):
+                    continue
+                for loc in cast("list[dict[str, Any]]", r):
+                    stop = _parse_stop(loc, require_physical=False)
+                    if not stop:
+                        continue
+                    stop["source"] = sid
+                    key = f"{sid}:{stop['extId']}"
+                    if key not in all_stops:
+                        all_stops[key] = stop
+            LOG.info(
+                "Extra source %s: %d grid points, %d errors",
+                sid or "?",
+                len(points),
+                sum(1 for r in extra_results if isinstance(r, Exception)),
+            )
+
+        # --- Stage 2: Platform discovery (primary source only) ---
+        discover_stops = [s for s in all_stops.values() if s.get("source") == primary_id]
         done = [0]
 
         async def _platforms_task(stop: dict[str, Any]) -> None:
             sub_stops = await _bounded(_discover_platforms(client, stop["lid"]))
             for sub in sub_stops:
                 if sub["extId"] not in all_stops:
+                    sub["source"] = primary_id
                     all_stops[sub["extId"]] = sub
             done[0] += 1  # safe: single-threaded asyncio, no await between check and assign
             if done[0] % 500 == 0:
@@ -245,13 +371,18 @@ async def build_stops_cache() -> dict[str, Any] | None:
             time.time() - start,
         )
 
-        # --- Stage 3: Redundancy filter ---
-        redundant = await _find_redundant_stops_parallel(client, sem, all_stops)
+        # --- Stage 3: Redundancy filter (primary source only) ---
+        primary_stops = {
+            key: stop for key, stop in all_stops.items() if stop.get("source") == primary_id
+        }
+        redundant = await _find_redundant_stops_parallel(client, sem, primary_stops)
         for ext_id in redundant:
-            del all_stops[ext_id]
+            all_stops.pop(ext_id, None)
         LOG.info("Removed %d redundant collection stops", len(redundant))
 
         # --- Error threshold check ---
+        # Extra-source failures must not discard the primary cache: a single
+        # sick provider would otherwise take the whole map's stops down.
         total_calls = len(grid_points) + len(discover_stops)
         total_errors = errors1 + errors2
         if total_calls > 0 and total_errors / total_calls > 0.10:
@@ -264,11 +395,16 @@ async def build_stops_cache() -> dict[str, Any] | None:
             return None
 
         final_stops = list(all_stops.values())
+        content_hash = _stops_content_hash(final_stops)
+        now_iso = datetime.now().isoformat()
+        built_at = _built_at_after_rebuild(load_stops_cache(), content_hash, now_iso)
 
         cache_data = {
             "stops": final_stops,
             "count": len(final_stops),
-            "built_at": datetime.now().isoformat(),
+            "built_at": built_at,
+            "checked_at": now_iso,
+            "content_hash": content_hash,
             "build_time_sec": round(time.time() - start, 1),
         }
 
@@ -390,10 +526,11 @@ def is_stops_cache_stale(cached: dict[str, Any] | None = None) -> bool:
         except Exception:
             return True
     try:
-        built_at = datetime.fromisoformat(cached.get("built_at", "2000-01-01"))
+        stamp = cached.get("checked_at") or cached.get("built_at", "2000-01-01")
+        checked_at = datetime.fromisoformat(stamp)
         now = datetime.now()
         reset_today = now.replace(hour=3, minute=0, second=0, microsecond=0)
-        return now >= reset_today and built_at < reset_today
+        return now >= reset_today and checked_at < reset_today
     except Exception:
         return True
 

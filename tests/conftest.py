@@ -1,4 +1,4 @@
-"""Pytest configuration for Busradar BW proxy tests."""
+"""Pytest configuration for Busradar DE proxy tests."""
 
 import json
 

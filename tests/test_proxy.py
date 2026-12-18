@@ -79,6 +79,72 @@ class TestHealth:
             app.state.stops_rebuilding = False
 
 
+class TestSources:
+    @pytest.mark.asyncio
+    async def test_lists_bus_sources_with_labels_and_skips_train(self, client, monkeypatch):
+        import json
+
+        import busradar_config
+
+        monkeypatch.setenv(
+            "BUSRADAR_HAFAS_SOURCES",
+            json.dumps(
+                [
+                    {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+                    {
+                        "id": "custom",
+                        "label": "Mein Netz",
+                        "endpoint": "https://c.example/m",
+                        "aid": "C",
+                    },
+                    {
+                        "id": "trains",
+                        "role": "trains",
+                        "endpoint": "https://t.example/m",
+                        "aid": "T",
+                    },
+                    {"id": "bw", "endpoint": "https://bw2.example/m", "aid": "B2"},
+                    {"endpoint": "https://noid.example/m", "aid": "N"},
+                ]
+            ),
+        )
+        busradar_config.reset()
+        try:
+            resp = await client.get("/api/sources")
+            assert resp.status_code == 200
+            assert resp.json() == {
+                "sources": [
+                    {
+                        "id": "bw",
+                        "label": "Baden-Württemberg",
+                        "status": "unknown",
+                        "lastRealtime": None,
+                        "checkedAt": None,
+                    },
+                    {
+                        "id": "custom",
+                        "label": "Mein Netz",
+                        "status": "unknown",
+                        "lastRealtime": None,
+                        "checkedAt": None,
+                    },
+                ]
+            }
+        finally:
+            busradar_config.reset()
+
+    @pytest.mark.asyncio
+    async def test_empty_config_returns_empty_list(self, client, monkeypatch):
+        import busradar_config
+
+        monkeypatch.setenv("BUSRADAR_HAFAS_SOURCES", "[]")
+        busradar_config.reset()
+        try:
+            assert (await client.get("/api/sources")).json() == {"sources": []}
+        finally:
+            busradar_config.reset()
+
+
 class TestReadVersion:
     def test_version_from_file(self, tmp_path, monkeypatch):
         import proxy
@@ -335,7 +401,7 @@ class TestServiceWorker:
         og:image URL + explicit 1200x630 dimensions are required by the crawlers."""
         body = (await client.get("/")).text
         assert '<meta property="og:type" content="website">' in body
-        assert '<meta property="og:title" content="Busradar BW">' in body
+        assert '<meta property="og:title" content="Busradar DE">' in body
         assert '<meta property="og:locale" content="de_DE">' in body
         assert '<meta property="og:locale:alternate" content="en_US">' in body
         assert (

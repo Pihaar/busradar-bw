@@ -70,6 +70,19 @@ export function updateStatus(count, dataAge, users) {
   state.lastUpdate = Date.now();
 }
 
+export function updateFeedWarning(feeds) {
+  var el = document.getElementById('status-warning');
+  if (!el) return;
+  var labels = Array.isArray(feeds) ? feeds : [];
+  if (!labels.length) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.hidden = false;
+  el.textContent = t('feed_warning', { feeds: labels.join(', ') });
+}
+
 export function showError(msg) {
   var dot = document.querySelector('.status-dot');
   dot.className = 'status-dot status-dot--error';

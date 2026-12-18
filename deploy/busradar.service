@@ -1,5 +1,5 @@
 [Unit]
-Description=Busradar BW — Live-Bustracker
+Description=Busradar DE — Live-Bustracker
 After=network-online.target
 Wants=network-online.target
 StartLimitBurst=5

@@ -157,6 +157,89 @@ describe('api.getStationBoard', () => {
   });
 });
 
+describe('api.setTrains', () => {
+  var originalFetch;
+  beforeEach(() => {
+    originalFetch = window.fetch;
+    window.fetch = vi.fn();
+  });
+  afterEach(() => {
+    window.fetch = originalFetch;
+  });
+
+  it('POSTs the enabled flag to /stream/trains', async () => {
+    window.fetch.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, enabled: true, remaining: 1800 }),
+    });
+    const out = await api.setTrains(true);
+    expect(window.fetch.mock.calls[0][0]).toContain('/stream/trains');
+    const opts = window.fetch.mock.calls[0][1];
+    expect(opts.method).toBe('POST');
+    expect(JSON.parse(opts.body)).toEqual({ enabled: true });
+    expect(out.remaining).toBe(1800);
+  });
+
+  it('sends a clamped remaining value on restore', async () => {
+    window.fetch.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, enabled: true, remaining: 120 }),
+    });
+    await api.setTrains(true, 120);
+    expect(JSON.parse(window.fetch.mock.calls[0][1].body)).toEqual({
+      enabled: true,
+      remaining: 120,
+    });
+  });
+
+  it('omits remaining on disable and clamps the upper bound', async () => {
+    window.fetch.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, enabled: false, remaining: 0 }),
+    });
+    await api.setTrains(false, 120);
+    expect(JSON.parse(window.fetch.mock.calls[0][1].body)).toEqual({ enabled: false });
+
+    await api.setTrains(true, 9999);
+    expect(JSON.parse(window.fetch.mock.calls[1][1].body)).toEqual({
+      enabled: true,
+      remaining: 1800,
+    });
+  });
+
+  it('throws on a non-ok response', async () => {
+    window.fetch.mockResolvedValue({ ok: false, status: 429 });
+    await expect(api.setTrains(false)).rejects.toThrow('HTTP 429');
+  });
+});
+
+describe('api.getSources', () => {
+  var originalFetch;
+  beforeEach(() => {
+    originalFetch = window.fetch;
+    window.fetch = vi.fn();
+  });
+  afterEach(() => {
+    window.fetch = originalFetch;
+  });
+
+  it('GETs the provider list', async () => {
+    window.fetch.mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ sources: [{ id: 'bw', label: 'BW' }] }),
+    });
+    const out = await api.getSources();
+    expect(window.fetch.mock.calls[0][0]).toContain('/sources');
+    expect(window.fetch.mock.calls[0][1].credentials).toBe('same-origin');
+    expect(out.sources).toEqual([{ id: 'bw', label: 'BW' }]);
+  });
+
+  it('throws on a non-ok response', async () => {
+    window.fetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(api.getSources()).rejects.toThrow('HTTP 500');
+  });
+});
+
 describe('api.selectStream (debounced)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -348,6 +431,9 @@ describe('settings', () => {
   beforeEach(() => {
     localStorage.clear();
     settings.current = null;
+    settings.providers = [];
+    settings.feedHealth = {};
+    settings._onProvidersChanged = null;
     settings._saveTimer = null;
     settings._userInterpolation = true;
   });
@@ -410,6 +496,211 @@ describe('settings', () => {
     it('validates showLocation', () => {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify({ showLocation: true }));
       expect(settings._loadAndValidate().showLocation).toBe(true);
+    });
+
+    it('validates and deduplicates disabledProviders', () => {
+      localStorage.setItem(
+        SETTINGS_KEY,
+        JSON.stringify({ disabledProviders: ['rmv', 'rmv', '', 7, 'x'.repeat(201)] }),
+      );
+      expect(settings._loadAndValidate().disabledProviders).toEqual(['rmv']);
+    });
+
+    it('rejects a non-array disabledProviders value', () => {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({ disabledProviders: 'rmv' }));
+      expect(settings._loadAndValidate().disabledProviders).toBeUndefined();
+    });
+  });
+
+  describe('providers', () => {
+    beforeEach(() => {
+      document.body.innerHTML =
+        '<details id="setting-providers" hidden><div id="provider-list"></div></details>';
+      settings.current = { disabledProviders: [] };
+    });
+
+    it('_enabledSourceIds returns null until the provider list is loaded', () => {
+      expect(settings._enabledSourceIds()).toBeNull();
+      settings.providers = [
+        { id: 'bw', label: 'BW' },
+        { id: 'rmv', label: 'RMV' },
+      ];
+      expect(settings._enabledSourceIds()).toEqual(['bw', 'rmv']);
+      settings.current.disabledProviders = ['rmv'];
+      expect(settings._enabledSourceIds()).toEqual(['bw']);
+    });
+
+    it('renderProviders unhides and renders checked provider rows', () => {
+      settings.providers = [
+        { id: 'bw', label: 'Baden-Württemberg' },
+        { id: 'rmv', label: 'RMV' },
+      ];
+      settings.current.disabledProviders = ['rmv'];
+      settings.renderProviders();
+      const details = document.getElementById('setting-providers');
+      expect(details.hidden).toBe(false);
+      const inputs = document.querySelectorAll('.provider-checkbox');
+      expect(inputs).toHaveLength(2);
+      expect(inputs[0].checked).toBe(true);
+      expect(inputs[1].checked).toBe(false);
+      expect(document.querySelectorAll('.provider-label')[1].textContent).toBe('RMV');
+      inputs[1].checked = true;
+      inputs[1].dispatchEvent(new Event('change'));
+      expect(settings.current.disabledProviders).toEqual([]);
+    });
+
+    it('renderProviders falls back to the id when a label is missing', () => {
+      settings.providers = [{ id: 'rmv' }];
+      settings.renderProviders();
+      expect(document.querySelector('.provider-label').textContent).toBe('rmv');
+      expect(document.querySelector('.provider-checkbox').getAttribute('aria-label')).toBe('rmv');
+    });
+
+    it('renderProviders is a no-op without the submenu DOM', () => {
+      document.body.innerHTML = '';
+      settings.providers = [{ id: 'bw', label: 'BW' }];
+      expect(() => settings.renderProviders()).not.toThrow();
+    });
+
+    it('renderProviders tolerates a missing current object', () => {
+      settings.providers = [{ id: 'bw', label: 'BW' }];
+      settings.current = null;
+      expect(settings._enabledSourceIds()).toEqual(['bw']);
+      settings.renderProviders();
+      expect(document.querySelector('.provider-checkbox').checked).toBe(true);
+    });
+
+    it('renderProviders hides the submenu when no providers are available', () => {
+      settings.providers = [];
+      const details = document.getElementById('setting-providers');
+      details.hidden = false;
+      settings.renderProviders();
+      expect(details.hidden).toBe(true);
+      expect(document.getElementById('provider-list').children).toHaveLength(0);
+    });
+
+    it('toggling a provider persists the disabled list and notifies', () => {
+      vi.useFakeTimers();
+      settings.providers = [
+        { id: 'bw', label: 'BW' },
+        { id: 'rmv', label: 'RMV' },
+      ];
+      const changed = vi.fn();
+      settings._onProvidersChanged = changed;
+      settings.setProviderEnabled('rmv', false);
+      expect(settings.current.disabledProviders).toEqual(['rmv']);
+      expect(changed).toHaveBeenCalledOnce();
+      settings.setProviderEnabled('rmv', true);
+      expect(settings.current.disabledProviders).toEqual([]);
+      vi.advanceTimersByTime(300);
+      const stored = JSON.parse(localStorage.getItem(SETTINGS_KEY));
+      expect(stored.disabledProviders).toEqual([]);
+      vi.useRealTimers();
+    });
+
+    it('setProviderEnabled ignores an empty id or missing current state', () => {
+      settings.setProviderEnabled('', false);
+      expect(settings.current.disabledProviders).toEqual([]);
+      settings.current = null;
+      settings.setProviderEnabled('bw', false);
+    });
+
+    it('updateFeedHealth marks affected rows and getFeedWarnings respects disabled providers', () => {
+      settings.providers = [
+        { id: 'bw', label: 'BW' },
+        { id: 'rmv', label: 'RMV' },
+      ];
+      settings.current = { disabledProviders: [] };
+      settings.renderProviders();
+      settings.updateFeedHealth([
+        { id: 'bw', status: 'stale', lastRealtime: Date.now() / 1000 - 3600 },
+        { id: 'rmv', status: 'ok', lastRealtime: Date.now() / 1000 },
+      ]);
+      const rows = [...document.querySelectorAll('.provider-row')];
+      expect(rows[0].classList.contains('provider-row--warning')).toBe(true);
+      expect(rows[0].querySelector('.provider-status').hidden).toBe(false);
+      expect(rows[0].querySelector('.provider-status').textContent).toContain('veraltet');
+      expect(rows[1].classList.contains('provider-row--warning')).toBe(false);
+      expect(rows[1].querySelector('.provider-status').hidden).toBe(true);
+      expect(settings.getFeedWarnings()).toEqual(['BW']);
+
+      settings.current.disabledProviders = ['bw'];
+      expect(settings.getFeedWarnings()).toEqual([]);
+    });
+
+    it('updateFeedHealth handles no_live, warnings without a timestamp and non-array input', () => {
+      settings.providers = [{ id: 'bw', label: 'BW' }];
+      settings.current = { disabledProviders: [] };
+      settings.renderProviders();
+      settings.updateFeedHealth([{ id: 'bw', status: 'no_live' }]);
+      const statusEl = document.querySelector('.provider-status');
+      expect(statusEl.textContent).toContain('Keine Livedaten');
+      expect(statusEl.title).toBe('');
+      settings.updateFeedHealth([null, { id: '', status: 'stale' }, { id: 7 }]);
+      expect(settings.getFeedWarnings()).toEqual([]);
+      settings.updateFeedHealth([{ id: 'bw', status: 'stale' }]);
+      settings.updateFeedHealth(null);
+      expect(settings.getFeedWarnings()).toEqual(['BW']);
+    });
+
+    it('updateFeedHealth treats upstream errors as warnings', () => {
+      settings.providers = [{ id: 'bw', label: 'BW' }];
+      settings.current = { disabledProviders: [] };
+      settings.renderProviders();
+      settings.updateFeedHealth([{ id: 'bw', status: 'error', lastRealtime: 123 }]);
+      const statusEl = document.querySelector('.provider-status');
+      expect(statusEl.textContent).toContain('Nicht erreichbar');
+      expect(statusEl.title).toContain('Letztes Livedaten-Update');
+      expect(settings.getFeedWarnings()).toEqual(['BW']);
+    });
+
+    it('getFeedWarnings falls back to feedHealth labels before providers are loaded', () => {
+      settings.providers = [];
+      settings.feedHealth = {
+        bw: { id: 'bw', label: 'Baden-Württemberg', status: 'no_live' },
+      };
+      expect(settings.getFeedWarnings()).toEqual(['Baden-Württemberg']);
+    });
+
+    it('_renderProviderStatus is a no-op without the provider list', () => {
+      document.body.innerHTML = '';
+      expect(() => settings._renderProviderStatus()).not.toThrow();
+    });
+
+    it('skips provider rows without an id or status element and providers without health', () => {
+      document.body.innerHTML =
+        '<div id="provider-list">' +
+        '<div class="provider-row"><span class="provider-status"></span></div>' +
+        '<div class="provider-row" data-provider-id="bw"><span class="provider-label"></span></div>' +
+        '</div>';
+      settings.feedHealth = { bw: { id: 'bw', status: 'stale' } };
+      settings._renderProviderStatus();
+      expect(
+        document
+          .querySelector('[data-provider-id="bw"]')
+          .classList.contains('provider-row--warning'),
+      ).toBe(true);
+
+      settings.providers = [
+        { id: 'bw', label: 'BW' },
+        { id: 'nw', label: 'NW' },
+      ];
+      settings.current = { disabledProviders: [] };
+      expect(settings.getFeedWarnings()).toEqual(['BW']);
+    });
+
+    it('getFeedWarnings uses feed ids when labels are absent', () => {
+      settings.providers = [];
+      settings.feedHealth = { bw: { id: 'bw', status: 'stale' } };
+      expect(settings.getFeedWarnings()).toEqual(['bw']);
+    });
+
+    it('tolerates a current object without a disabledProviders field', () => {
+      settings.current = {};
+      settings.providers = [{ id: 'bw', label: 'BW' }];
+      expect(settings._enabledSourceIds()).toEqual(['bw']);
+      settings.setProviderEnabled('bw', false);
+      expect(settings.current.disabledProviders).toEqual(['bw']);
     });
   });
 

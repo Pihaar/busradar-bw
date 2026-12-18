@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#0a0e1a" id="meta-theme-color">
-  <meta name="description" content="Live-Bustracker für Baden-Württemberg — Echtzeit-Positionen und Verspätungen">
+  <meta name="description" content="Live-Bustracker für Busse und Züge in Deutschland — Echtzeit-Positionen und Verspätungen">
   <meta name="mobile-web-app-capable" content="yes">
   <!-- CARTO Basemaps API key, injected server-side from the env (empty when
        unconfigured). Read at runtime to build the tile URLs. -->
@@ -13,22 +13,22 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="preconnect" href="https://a.basemaps.cartocdn.com" crossorigin>
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
-  <title>Busradar BW</title>
+  <title>Busradar DE</title>
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Busradar BW">
+  <meta property="og:site_name" content="Busradar DE">
   <meta property="og:locale" content="de_DE">
   <meta property="og:locale:alternate" content="en_US">
   <meta property="og:url" content="https://busradar.pihaar.de/">
-  <meta property="og:title" content="Busradar BW">
-  <meta property="og:description" content="Live-Bustracker für Baden-Württemberg — Echtzeit-Positionen und Verspätungen">
+  <meta property="og:title" content="Busradar DE">
+  <meta property="og:description" content="Live-Bustracker für Busse und Züge in Deutschland — Echtzeit-Positionen und Verspätungen">
   <meta property="og:image" content="https://busradar.pihaar.de/og-image.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Busradar BW: Live-Buspositionen auf der Karte um Sandhausen">
+  <meta property="og:image:alt" content="Busradar DE: Live-Buspositionen auf der Karte">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Busradar BW">
-  <meta name="twitter:description" content="Live-Bustracker für Baden-Württemberg — Echtzeit-Positionen und Verspätungen">
+  <meta name="twitter:title" content="Busradar DE">
+  <meta name="twitter:description" content="Live-Bustracker für Busse und Züge in Deutschland — Echtzeit-Positionen und Verspätungen">
   <meta name="twitter:image" content="https://busradar.pihaar.de/og-image.png">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="vendor/leaflet.css">
@@ -38,13 +38,13 @@
 <body>
   <a href="#control-panel" class="skip-link" data-i18n="skip_link">Zum Steuerfeld springen</a>
 
-  <main id="map" data-i18n-aria="aria_map" aria-label="Live-Buskarte Baden-Württemberg"></main>
+  <main id="map" data-i18n-aria="aria_map" aria-label="Live-Buskarte Deutschland"></main>
 
   <aside id="control-panel" role="complementary" data-i18n-aria="aria_controls" aria-label="Kartensteuerung">
     <div class="panel-header">
       <div class="panel-header-left">
-        <h1 class="panel-title">Busradar <span class="panel-title-accent">BW</span></h1>
-        <span class="panel-subtitle">DB Regio Bus</span>
+        <h1 class="panel-title">Busradar <span class="panel-title-accent">DE</span></h1>
+        <span class="panel-subtitle">Live-Bustracker</span>
       </div>
       <button id="settings-btn" class="panel-icon-btn" data-i18n-aria="settings_label" aria-label="Einstellungen" aria-expanded="false" aria-controls="settings-panel">⚙</button>
     </div>
@@ -52,6 +52,7 @@
       <span class="status-dot" aria-hidden="true"></span>
       <span class="status-text" id="status-text" data-i18n="connecting">Verbinde…</span>
     </div>
+    <div class="status-warning" id="status-warning" role="status" hidden></div>
     <div class="search-container">
       <input type="search" id="search-input" class="search-input"
              data-i18n-placeholder="search_placeholder"
@@ -68,6 +69,18 @@
           <button class="settings-opt settings-opt--active" role="radio" aria-checked="true" data-value="CALC" data-i18n="setting_interpolated">Interpoliert</button>
           <button class="settings-opt" role="radio" aria-checked="false" data-value="REPORT_ONLY" data-i18n="setting_gps_only">Nur GPS</button>
         </div>
+      </div>
+      <details class="settings-providers" id="setting-providers" hidden>
+        <summary data-i18n="setting_providers">Datenprovider</summary>
+        <div class="provider-list" id="provider-list"></div>
+      </details>
+      <div class="settings-group">
+        <span class="settings-label" data-i18n="setting_trains">Zugtracking</span>
+        <div class="settings-options" id="setting-trains" role="switch">
+          <button class="settings-opt settings-opt--active" role="switch" aria-checked="true" data-value="off" data-i18n="setting_off">Aus</button>
+          <button class="settings-opt" role="switch" aria-checked="false" data-value="on" data-i18n="setting_on">An</button>
+        </div>
+        <div class="settings-hint settings-hint--inline" id="hint-trains" hidden></div>
       </div>
       <div class="settings-group">
         <span class="settings-label" data-i18n="setting_animation">Bus-Animation</span>
@@ -154,12 +167,12 @@
 
   <dialog id="about-dialog" class="about-dialog" aria-labelledby="about-dialog-title">
     <div class="about-content">
-      <h2 class="about-title" id="about-dialog-title" data-i18n="about_title">Busradar BW</h2>
-      <p data-i18n="about_intro">Live-Bustracker für Baden-Württemberg als Ersatz für die eingestellte App "DB Busradar Baden-Württemberg".</p>
+      <h2 class="about-title" id="about-dialog-title" data-i18n="about_title">Busradar DE</h2>
+      <p data-i18n="about_intro">Live-Bustracker für Busse und Züge in Deutschland – als Ersatz für die eingestellte App "DB Busradar Baden-Württemberg" entstanden.</p>
       <h3 data-i18n="about_data_heading">Datenquelle</h3>
-      <p data-i18n="about_data_text">Echtzeit-Positionen via HAFAS API.</p>
-      <p data-i18n="about_data_publisher">Herausgeber: DB Regio Bus Baden-Württemberg (dbregiobus-bawue.de).</p>
-      <p data-i18n="about_data_coverage">Nur Busse von DB Regio Bus (BRN, Südwestbus). Andere Betreiber wie rnv, SSB oder KVV sind nicht enthalten.</p>
+      <p data-i18n="about_data_text">Echtzeit-Positionen via HAFAS-APIs, gepusht über Server-Sent Events.</p>
+      <p data-i18n="about_data_publisher">Datenquellen: HAFAS-APIs der jeweiligen Verkehrsverbünde und Betreiber (u. a. DB Regio Bus Baden-Württemberg, RMV und Saarfahrplan); Zugdaten via db-smartrbl.</p>
+      <p data-i18n="about_data_coverage">Die Abdeckung hängt von den aktivierten Datenprovidern ab; nicht alle Regionen und Betreiber in Deutschland sind enthalten.</p>
       <p data-i18n="about_data_map">Kartendaten: © OpenStreetMap-Mitwirkende, © CARTO.</p>
       <h3 data-i18n="about_legal_heading">Rechtliches</h3>
       <p data-i18n="about_legal_text">Privates, nicht-kommerzielles Projekt. Keine Gewähr für Vollständigkeit oder Korrektheit der angezeigten Daten.</p>

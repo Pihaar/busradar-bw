@@ -2,7 +2,7 @@
 Name:           busradar-bw
 Version:        1.0.0
 Release:        1
-Summary:        Live-Bustracker für Baden-Württemberg
+Summary:        Live-Bustracker für Busse und Züge in Deutschland
 License:        MIT AND BSD-2-Clause
 Group:          Productivity/Networking/Web/Servers
 URL:            https://busradar.pihaar.de
@@ -33,7 +33,7 @@ Provides:       user(busradar)
 %systemd_requires
 
 %description
-Live-Bustracker für Baden-Württemberg. Zeigt Echtzeit-Buspositionen
+Live-Bustracker für Busse und Züge in Deutschland. Zeigt Echtzeit-Buspositionen
 auf einer OpenStreetMap-Karte. HAFAS-API Backend-Proxy mit FastAPI.
 
 %prep

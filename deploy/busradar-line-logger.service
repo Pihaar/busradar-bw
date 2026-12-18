@@ -1,5 +1,5 @@
 [Unit]
-Description=Busradar BW — Line Delay Logger
+Description=Busradar DE — Line Delay Logger
 After=network-online.target
 Wants=network-online.target
 

@@ -1,5 +1,5 @@
 """
-Busradar BW — Caching primitives.
+Busradar DE — Caching primitives.
 
 * `_Cache` — single-slot async cache with tick-aware expiry.
 * Per-endpoint dict caches + locks + inflight maps for journey,
@@ -115,6 +115,12 @@ _inflight_follow_geopos: dict[tuple[Any, ...], asyncio.Future[dict[str, Any]]] =
 _inflight: dict[tuple[Any, ...], asyncio.Future[dict[str, Any]]] = {}
 
 _line_search_cache: dict[str, tuple[float, Any]] = {}
+
+# Train layer: one shared snapshot per quantized viewport + tick. Polled only
+# while at least one SSE subscriber has train tracking enabled.
+_train_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_train_cache_lock = asyncio.Lock()
+_inflight_trains: dict[tuple[Any, ...], asyncio.Future[dict[str, Any]]] = {}
 
 
 async def cached_singleflight(

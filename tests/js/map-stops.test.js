@@ -30,6 +30,7 @@ function makeCircleMarkerMock() {
     addTo: vi.fn(function () {
       return m;
     }),
+    remove: vi.fn(),
   };
   return m;
 }
@@ -53,7 +54,7 @@ vi.mock('../../static/api.js', () => ({
 }));
 vi.mock('../../static/ui.js', () => ({ ui: { showStationBoard: vi.fn() } }));
 
-const { stopsLayer } = await import('../../static/map.js');
+const { stopsLayer, providerAllows } = await import('../../static/map.js');
 const { state, settings } = await import('../../static/state.js');
 const { ui } = await import('../../static/ui.js');
 
@@ -79,7 +80,8 @@ beforeEach(() => {
   state.allStops = new Map();
   state.map = makeMapMock(15);
   state.stopLayer = null;
-  settings.current = { lang: 'de' };
+  settings.current = { lang: 'de', disabledProviders: [] };
+  settings.providers = [];
   localStorage.clear();
   getStops.mockReset();
   ui.showStationBoard.mockClear();
@@ -88,6 +90,7 @@ beforeEach(() => {
   // Reset throttle memo left over between tests
   stopsLayer._lastKey = undefined;
   stopsLayer._lastFetch = undefined;
+  stopsLayer._cacheBuiltAt = null;
 });
 
 afterEach(() => {
@@ -150,6 +153,99 @@ describe('stopsLayer.addStopMarker', () => {
     m._clickCbs[0]();
     expect(state._userInteractionSeq).toBe(1);
     expect(ui.showStationBoard).toHaveBeenCalledWith(stop);
+  });
+});
+
+describe('provider filter', () => {
+  it('providerAllows keeps untagged sources and filters disabled ids', () => {
+    expect(providerAllows(undefined)).toBe(true);
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    expect(providerAllows('bw')).toBe(true);
+    expect(providerAllows('rmv')).toBe(false);
+  });
+
+  it('addStopMarker skips a disabled provider', () => {
+    state.stopLayer = makeLayerMock();
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    stopsLayer.addStopMarker({
+      lid: 'r1',
+      name: 'RMV Stop',
+      lat: 49.34,
+      lon: 8.66,
+      source: 'rmv',
+    });
+    expect(L.circleMarker).not.toHaveBeenCalled();
+    stopsLayer.addStopMarker({
+      lid: 'b1',
+      name: 'BW Stop',
+      lat: 49.34,
+      lon: 8.66,
+      source: 'bw',
+    });
+    expect(L.circleMarker).toHaveBeenCalledOnce();
+  });
+
+  it('update drops harvested stops from a disabled provider', () => {
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    stopsLayer.update([
+      {
+        source: 'rmv',
+        stops: [{ lid: 'r1', name: 'RMV', lat: 49.34, lon: 8.66 }],
+      },
+      {
+        source: 'bw',
+        stops: [{ lid: 'b1', name: 'BW', lat: 49.34, lon: 8.66 }],
+      },
+    ]);
+    expect(L.circleMarker).toHaveBeenCalledOnce();
+    expect(state.allStops.has('r1')).toBe(false);
+    expect(state.allStops.has('b1')).toBe(true);
+  });
+
+  it('reloadForProviders clears and reloads stops for the current zoom', () => {
+    state.stopLayer = makeLayerMock();
+    const remove = vi.fn();
+    state.allStops.set('s1', { marker: { remove }, data: { lid: 's1' } });
+    state.allStops.set('s2', { data: { lid: 's2' } });
+    const cacheSpy = vi.spyOn(stopsLayer, 'loadFromCache').mockImplementation(() => {});
+    const loadSpy = vi.spyOn(stopsLayer, 'loadAll').mockImplementation(() => {});
+    stopsLayer.reloadForProviders();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(state.allStops.size).toBe(0);
+    expect(cacheSpy).toHaveBeenCalledOnce();
+    expect(loadSpy).toHaveBeenCalledOnce();
+
+    cacheSpy.mockClear();
+    loadSpy.mockClear();
+    state.stopLayer = null;
+    stopsLayer.reloadForProviders();
+    expect(cacheSpy).not.toHaveBeenCalled();
+    cacheSpy.mockRestore();
+    loadSpy.mockRestore();
+  });
+
+  it('reloadForProviders skips the HAFAS reload when zoomed out', () => {
+    state.stopLayer = makeLayerMock();
+    state.map = makeMapMock(13);
+    const cacheSpy = vi.spyOn(stopsLayer, 'loadFromCache').mockImplementation(() => {});
+    const loadSpy = vi.spyOn(stopsLayer, 'loadAll').mockImplementation(() => {});
+    stopsLayer.reloadForProviders();
+    expect(cacheSpy).toHaveBeenCalledOnce();
+    expect(loadSpy).not.toHaveBeenCalled();
+    cacheSpy.mockRestore();
+    loadSpy.mockRestore();
   });
 });
 
@@ -318,6 +414,152 @@ describe('stopsLayer.loadAll', () => {
     saveSpy.mockRestore();
   });
 
+  it('drops cached server stops that are no longer in the response and updates the cache', async () => {
+    localStorage.setItem(
+      CACHE_KEY,
+      JSON.stringify({
+        ts: Date.now(),
+        stops: [
+          { lid: 'oldA', name: 'Steig A', lat: 49.3029, lon: 8.6429, source: 'bw' },
+          { lid: 'oldB', name: 'Steig B', lat: 49.3028, lon: 8.6433, source: 'bw' },
+        ],
+      }),
+    );
+    state.stopLayer = makeLayerMock();
+    stopsLayer.loadFromCache();
+    const oldA = state.allStops.get('oldA');
+    const oldB = state.allStops.get('oldB');
+    getStops.mockResolvedValue({
+      stops: [{ lid: 'newA', name: 'Steig A', lat: 49.3029, lon: 8.6429, source: 'bw' }],
+    });
+    stopsLayer.loadAll(49.3029, 8.6429, 5000);
+    await vi.waitFor(() => expect(state.allStops.has('newA')).toBe(true));
+    expect(state.allStops.has('oldA')).toBe(false);
+    expect(state.allStops.has('oldB')).toBe(false);
+    expect(oldA.marker.remove).toHaveBeenCalledOnce();
+    expect(oldB.marker.remove).toHaveBeenCalledOnce();
+    const stored = JSON.parse(localStorage.getItem(CACHE_KEY));
+    expect(stored.stops.map((s) => s.lid)).toEqual(['newA']);
+  });
+
+  it('prunes only in-radius server-cache entries and tolerates incomplete entries', async () => {
+    state.stopLayer = makeLayerMock();
+    const keepMarker = { remove: vi.fn() };
+    state.allStops.set('present', {
+      marker: keepMarker,
+      data: { lid: 'present', lat: 49.3401, lon: 8.6601 },
+      _serverCache: true,
+    });
+    state.allStops.set('far', {
+      marker: { remove: vi.fn() },
+      data: { lid: 'far', lat: 49.5, lon: 8.9 },
+      _serverCache: true,
+    });
+    state.allStops.set('vehicle', {
+      marker: { remove: vi.fn() },
+      data: { lid: 'vehicle', lat: 49.3401, lon: 8.6601 },
+      _serverCache: false,
+    });
+    state.allStops.set('nolat', {
+      marker: { remove: vi.fn() },
+      data: { lid: 'nolat', lon: 8.6601 },
+      _serverCache: true,
+    });
+    state.allStops.set('nolon', {
+      marker: { remove: vi.fn() },
+      data: { lid: 'nolon', lat: 49.3401 },
+      _serverCache: true,
+    });
+    state.allStops.set('nodata', {
+      marker: { remove: vi.fn() },
+      _serverCache: true,
+    });
+    state.allStops.set('nadata', {
+      data: { lid: 'nadata', lat: 49.3401, lon: 8.6601 },
+      _serverCache: true,
+    });
+    getStops.mockResolvedValue({
+      stops: [{ lid: 'present', name: 'P', lat: 49.3401, lon: 8.6601 }],
+    });
+    stopsLayer.loadAll(49.34, 8.66, 5000);
+    await vi.waitFor(() => expect(state.allStops.has('nadata')).toBe(false));
+    expect(state.allStops.has('present')).toBe(true);
+    expect(state.allStops.has('far')).toBe(true);
+    expect(state.allStops.has('vehicle')).toBe(true);
+    expect(state.allStops.has('nolat')).toBe(true);
+    expect(state.allStops.has('nolon')).toBe(true);
+    expect(state.allStops.has('nodata')).toBe(true);
+    expect(keepMarker.remove).not.toHaveBeenCalled();
+  });
+
+  it('clears all cached server stops when the server builtAt changes', async () => {
+    localStorage.setItem(
+      CACHE_KEY,
+      JSON.stringify({
+        ts: Date.now(),
+        builtAt: '2026-12-17T03:00:00',
+        stops: [
+          { lid: 'oldNear', name: 'Alt Nah', lat: 49.3029, lon: 8.6429, source: 'bw' },
+          { lid: 'oldFar', name: 'Alt Fern', lat: 49.6, lon: 9.2, source: 'bw' },
+        ],
+      }),
+    );
+    state.stopLayer = makeLayerMock();
+    stopsLayer.loadFromCache();
+    expect(stopsLayer._cacheBuiltAt).toBe('2026-12-17T03:00:00');
+    stopsLayer.addStopMarker({
+      lid: 'veh',
+      name: 'Fahrzeug',
+      lat: 49.3029,
+      lon: 8.6429,
+      source: 'bw',
+    });
+    const oldNear = state.allStops.get('oldNear');
+    const oldFar = state.allStops.get('oldFar');
+    getStops.mockResolvedValue({
+      builtAt: '2026-12-18T03:00:00',
+      stops: [{ lid: 'newNear', name: 'Neu Nah', lat: 49.3029, lon: 8.6429, source: 'bw' }],
+    });
+    stopsLayer.loadAll(49.3029, 8.6429, 5000);
+    await vi.waitFor(() => expect(state.allStops.has('newNear')).toBe(true));
+    expect(state.allStops.has('oldNear')).toBe(false);
+    expect(state.allStops.has('oldFar')).toBe(false);
+    expect(state.allStops.has('veh')).toBe(true);
+    expect(oldNear.marker.remove).toHaveBeenCalledOnce();
+    expect(oldFar.marker.remove).toHaveBeenCalledOnce();
+    const stored = JSON.parse(localStorage.getItem(CACHE_KEY));
+    expect(stored.builtAt).toBe('2026-12-18T03:00:00');
+    expect(stored.stops.map((s) => s.lid).sort()).toEqual(['newNear', 'veh']);
+  });
+
+  it('keeps cached server stops outside the radius when builtAt is unchanged', async () => {
+    state.stopLayer = makeLayerMock();
+    const farMarker = { remove: vi.fn() };
+    state.allStops.set('far', {
+      marker: farMarker,
+      data: { lid: 'far', lat: 49.5, lon: 8.9 },
+      _serverCache: true,
+    });
+    stopsLayer._cacheBuiltAt = 'v1';
+    getStops.mockResolvedValue({ builtAt: 'v1', stops: [] });
+    stopsLayer.loadAll(49.34, 8.66, 5000);
+    await vi.waitFor(() => expect(getStops).toHaveBeenCalled());
+    await Promise.resolve();
+    expect(state.allStops.has('far')).toBe(true);
+    expect(farMarker.remove).not.toHaveBeenCalled();
+  });
+
+  it('persists a new builtAt even when the server returns no stops', async () => {
+    state.stopLayer = makeLayerMock();
+    const saveSpy = vi.spyOn(stopsLayer, 'saveToCache');
+    stopsLayer._cacheBuiltAt = 'v1';
+    getStops.mockResolvedValue({ builtAt: 'v2', stops: [] });
+    stopsLayer.loadAll(49.34, 8.66, 5000);
+    await vi.waitFor(() => expect(saveSpy).toHaveBeenCalled());
+    expect(JSON.parse(localStorage.getItem(CACHE_KEY)).builtAt).toBe('v2');
+    saveSpy.mockRestore();
+  });
+
   it('defaults the radius to 5000 when none is given', async () => {
     getStops.mockResolvedValue({ stops: [] });
     stopsLayer.loadAll(49.34, 8.66);
@@ -378,6 +620,22 @@ describe('stopsLayer.update', () => {
     expect(L.circleMarker).not.toHaveBeenCalled();
     expect(saveSpy).not.toHaveBeenCalled();
     saveSpy.mockRestore();
+  });
+
+  it('preserves a stop-level source over the vehicle source', () => {
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    stopsLayer.update([
+      {
+        source: 'bw',
+        stops: [{ lid: 'r1', name: 'RMV', lat: 49.34, lon: 8.66, source: 'rmv' }],
+      },
+    ]);
+    expect(L.circleMarker).not.toHaveBeenCalled();
+    expect(state.allStops.has('r1')).toBe(false);
   });
 
   it('skips stops with missing lid or zeroed coordinates and already-known stops', () => {

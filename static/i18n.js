@@ -1,5 +1,5 @@
 /**
- * Busradar BW — Internationalization (i18n) Strings
+ * Busradar DE — Internationalization (i18n) Strings
  * Loaded before app.js. Provides window.I18N with DE + EN translations.
  */
 (function () {
@@ -44,6 +44,21 @@
   de.stop_dwell_aria = 'Standzeit {n} Minuten';
   en.stop_dwell_aria = 'Dwell time {n} minutes';
 
+  de.stop_cancelled = 'Halt entfällt';
+  en.stop_cancelled = 'Stop cancelled';
+
+  de.stop_additional = 'Zusatzhalt';
+  en.stop_additional = 'Extra stop';
+
+  de.hafas_train_number = 'Zugnummer';
+  en.hafas_train_number = 'Train number';
+
+  de.hafas_vehicle_run = 'Fahrzeugumlauf';
+  en.hafas_vehicle_run = 'Vehicle circulation';
+
+  de.hafas_course_section = 'Kursabschnitt';
+  en.hafas_course_section = 'Course section';
+
   // === SEARCH ===
   de.search_placeholder = 'Haltestelle oder Linie…';
   en.search_placeholder = 'Stop or line…';
@@ -79,6 +94,12 @@
 
   de.journey_cancelled = 'Diese Fahrt fällt aus.';
   en.journey_cancelled = 'This journey has been cancelled.';
+
+  de.journey_cancelled_stops = 'Halt entfällt: {stops}';
+  en.journey_cancelled_stops = 'Stop cancelled: {stops}';
+
+  de.journey_changed_stops = 'Halt geändert: {stops}';
+  en.journey_changed_stops = 'Stop changed: {stops}';
 
   de.journey_poll_expired = 'Keine Echtzeitdaten. Seite neu laden.';
   en.journey_poll_expired = 'No real-time data. Reload page.';
@@ -194,6 +215,42 @@
   de.setting_posmode = 'Positionsmodus';
   en.setting_posmode = 'Position mode';
 
+  de.setting_providers = 'Datenprovider';
+  en.setting_providers = 'Data providers';
+
+  de.feed_no_live = 'Keine Livedaten';
+  en.feed_no_live = 'No live data';
+
+  de.feed_stale = 'Livedaten veraltet';
+  en.feed_stale = 'Live data stale';
+
+  de.feed_error = 'Nicht erreichbar';
+  en.feed_error = 'Unavailable';
+
+  de.feed_last_live = 'Letztes Livedaten-Update: {time}';
+  en.feed_last_live = 'Last live update: {time}';
+
+  de.feed_warning = '⚠ Keine aktuellen Livedaten: {feeds}';
+  en.feed_warning = '⚠ No current live data: {feeds}';
+
+  de.setting_trains = 'Zugtracking';
+  en.setting_trains = 'Train tracking';
+
+  de.trains_active = 'Zugtracking aktiv – noch {min} min';
+  en.trains_active = 'Train tracking active – {min} min left';
+
+  de.trains_expired = 'Zugtracking automatisch beendet';
+  en.trains_expired = 'Train tracking ended automatically';
+
+  de.trains_enabled = 'Zugtracking aktiviert';
+  en.trains_enabled = 'Train tracking enabled';
+
+  de.trains_disabled = 'Zugtracking deaktiviert';
+  en.trains_disabled = 'Train tracking disabled';
+
+  de.trains_failed = 'Zugtracking konnte nicht aktiviert werden';
+  en.trains_failed = 'Could not enable train tracking';
+
   de.setting_theme = 'Darstellung';
   en.setting_theme = 'Appearance';
 
@@ -297,8 +354,8 @@
   en.hint_animation_disabled = 'Animation disabled (zoomed out too far)';
 
   // === ACCESSIBILITY ===
-  de.aria_map = 'Live-Buskarte Baden-Württemberg';
-  en.aria_map = 'Live bus map Baden-Württemberg';
+  de.aria_map = 'Live-Buskarte Deutschland';
+  en.aria_map = 'Live bus map Germany';
 
   de.aria_controls = 'Kartensteuerung';
   en.aria_controls = 'Map controls';
@@ -322,27 +379,29 @@
   en.close_label = 'Close';
 
   // === ABOUT DIALOG ===
-  de.about_title = 'Busradar BW';
-  en.about_title = 'Busradar BW';
+  de.about_title = 'Busradar DE';
+  en.about_title = 'Busradar DE';
 
   de.about_intro =
-    'Live-Bustracker für Baden-Württemberg als Ersatz für die eingestellte App "DB Busradar Baden-Württemberg".';
+    'Live-Bustracker für Busse und Züge in Deutschland – als Ersatz für die eingestellte App "DB Busradar Baden-Württemberg" entstanden.';
   en.about_intro =
-    'Live bus tracker for Baden-Württemberg, replacing the discontinued "DB Busradar Baden-Württemberg" app.';
+    'Live bus and train tracker for Germany – started as a replacement for the discontinued "DB Busradar Baden-Württemberg" app.';
 
   de.about_data_heading = 'Datenquelle';
   en.about_data_heading = 'Data source';
 
-  de.about_data_text = 'Echtzeit-Positionen via HAFAS API, gepusht über Server-Sent Events.';
-  en.about_data_text = 'Real-time positions via HAFAS API, pushed via Server-Sent Events.';
+  de.about_data_text = 'Echtzeit-Positionen via HAFAS-APIs, gepusht über Server-Sent Events.';
+  en.about_data_text = 'Real-time positions via HAFAS APIs, pushed via Server-Sent Events.';
 
-  de.about_data_publisher = 'Herausgeber: DB Regio Bus Baden-Württemberg (dbregiobus-bawue.de).';
-  en.about_data_publisher = 'Publisher: DB Regio Bus Baden-Württemberg (dbregiobus-bawue.de).';
+  de.about_data_publisher =
+    'Datenquellen: HAFAS-APIs der jeweiligen Verkehrsverbünde und Betreiber (u. a. DB Regio Bus Baden-Württemberg, RMV und Saarfahrplan); Zugdaten via db-smartrbl.';
+  en.about_data_publisher =
+    'Data sources: HAFAS APIs of the respective transport associations and operators (including DB Regio Bus Baden-Württemberg, RMV and Saarfahrplan); train data via db-smartrbl.';
 
   de.about_data_coverage =
-    'Nur Busse von DB Regio Bus (BRN, Südwestbus). Andere Betreiber wie rnv, SSB oder KVV sind nicht enthalten.';
+    'Die Abdeckung hängt von den aktivierten Datenprovidern ab; nicht alle Regionen und Betreiber in Deutschland sind enthalten.';
   en.about_data_coverage =
-    'Only buses operated by DB Regio Bus (BRN, Südwestbus). Other operators such as rnv, SSB, or KVV are not included.';
+    'Coverage depends on the enabled data providers; not all regions and operators in Germany are included.';
 
   de.about_data_map = 'Kartendaten: © OpenStreetMap-Mitwirkende, © CARTO.';
   en.about_data_map = 'Map data: © OpenStreetMap contributors, © CARTO.';
@@ -403,11 +462,11 @@
   de.share_label = 'Teilen';
   en.share_label = 'Share';
 
-  de.share_title_journey = '{line} → {dir} | Busradar BW';
-  en.share_title_journey = '{line} → {dir} | Busradar BW';
+  de.share_title_journey = '{line} → {dir} | Busradar DE';
+  en.share_title_journey = '{line} → {dir} | Busradar DE';
 
-  de.share_title_stop = '{name} | Busradar BW';
-  en.share_title_stop = '{name} | Busradar BW';
+  de.share_title_stop = '{name} | Busradar DE';
+  en.share_title_stop = '{name} | Busradar DE';
 
   de.share_copied = 'Link kopiert';
   en.share_copied = 'Link copied';

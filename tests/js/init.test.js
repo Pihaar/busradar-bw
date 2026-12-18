@@ -98,19 +98,22 @@ const refreshMock = {
   refresh: vi.fn(),
   showError: vi.fn(),
   announce: vi.fn(),
+  setTrainTracking: vi.fn(),
 };
 vi.mock('../../static/refresh.js', () => refreshMock);
 
 const urlStateMock = { parse: vi.fn(() => Object.create(null)), saveMapPosition: vi.fn() };
+const apiMock = { getSources: vi.fn(() => Promise.resolve({ sources: [] })) };
 vi.mock('../../static/api.js', () => ({
   trackedFetch: (...a) => window.fetch(...a),
   urlState: urlStateMock,
+  api: apiMock,
 }));
 
 const mapMock = {
   mapModule: { init: vi.fn() },
   markers: { clearVehicles: vi.fn() },
-  stopsLayer: { init: vi.fn(), loadAll: vi.fn() },
+  stopsLayer: { init: vi.fn(), loadAll: vi.fn(), reloadForProviders: vi.fn() },
   setUserLocationMarker: vi.fn(),
   startLocationWatch: vi.fn(),
   stopLocationWatch: vi.fn(),
@@ -152,6 +155,12 @@ function buildSettingsDom() {
         <button class="settings-opt settings-opt--active" data-value="CALC"></button>
         <button class="settings-opt" data-value="REPORT_ONLY"></button>
       </div>
+      <details id="setting-providers" hidden><div id="provider-list"></div></details>
+      <div class="settings-options" id="setting-trains">
+        <button class="settings-opt settings-opt--active" data-value="off"></button>
+        <button class="settings-opt" data-value="on"></button>
+      </div>
+      <div class="settings-hint" id="hint-trains" hidden></div>
       <div class="settings-options" id="setting-interpolation">
         <button class="settings-opt settings-opt--active" data-value="on"></button>
         <button class="settings-opt" data-value="off"></button>
@@ -194,6 +203,7 @@ beforeEach(async () => {
   clearRecorderMaps();
   installRecorders();
   vi.clearAllMocks();
+  apiMock.getSources.mockResolvedValue({ sources: [] });
   buildSettingsDom();
   setReadyState('complete');
 
@@ -349,6 +359,30 @@ describe('settings._bindUI — interpolation toggle', () => {
   });
 });
 
+describe('settings._bindUI — train toggle', () => {
+  beforeEach(() => {
+    settings.init();
+    settings._bindUI();
+    state.trainsEnabled = false;
+  });
+
+  it('enabling calls setTrainTracking(true)', () => {
+    click(optOf('setting-trains', 'on'));
+    expect(refreshMock.setTrainTracking).toHaveBeenCalledWith(true);
+  });
+
+  it('clicking off while disabled is a no-op', () => {
+    click(optOf('setting-trains', 'off'));
+    expect(refreshMock.setTrainTracking).not.toHaveBeenCalled();
+  });
+
+  it('disabling an active layer calls setTrainTracking(false)', () => {
+    state.trainsEnabled = true;
+    click(optOf('setting-trains', 'off'));
+    expect(refreshMock.setTrainTracking).toHaveBeenCalledWith(false);
+  });
+});
+
 describe('settings._bindUI — posmode toggle', () => {
   beforeEach(() => {
     settings.init();
@@ -374,6 +408,30 @@ describe('settings._bindUI — posmode toggle', () => {
     click(optOf('setting-posmode', 'REPORT_ONLY'));
     expect(settings.current.posMode).toBe('REPORT_ONLY');
     expect(refreshMock.announce).toHaveBeenCalled();
+  });
+
+  it('switching to REPORT_ONLY disables an active train layer', () => {
+    settings.current.posMode = 'CALC';
+    state.trainsEnabled = true;
+    click(optOf('setting-posmode', 'REPORT_ONLY'));
+    expect(refreshMock.setTrainTracking).toHaveBeenCalledWith(false);
+    expect(document.getElementById('setting-trains').getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('leaves the train toggle alone when the layer is already off', () => {
+    settings.current.posMode = 'CALC';
+    state.trainsEnabled = false;
+    click(optOf('setting-posmode', 'REPORT_ONLY'));
+    expect(refreshMock.setTrainTracking).not.toHaveBeenCalled();
+    expect(document.getElementById('setting-trains').getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('switching back to CALC re-enables the train toggle', () => {
+    settings.current.posMode = 'REPORT_ONLY';
+    settings._applyPosModeConstraint();
+    click(optOf('setting-posmode', 'CALC'));
+    expect(document.getElementById('setting-trains').getAttribute('aria-disabled')).toBe('false');
+    expect(optOf('setting-trains', 'off').hasAttribute('disabled')).toBe(false);
   });
 
   it('a real switch clears all vehicle markers', () => {
@@ -1111,5 +1169,90 @@ describe('bootstrap guard TRUE arm — fresh no-flag import', () => {
     dcl();
     expect(map.mapModule.init).toHaveBeenCalledTimes(1);
     expect(s.map).toBeTruthy();
+  });
+
+  it('provider changes close the panel, clear markers and re-anchor the viewport', async () => {
+    const { state: s, settings: st } = await freshInit(Object.create(null), 'complete');
+    s.selectedJid = 'J1';
+    refreshMock.notifyViewportChange.mockClear();
+    st._onProvidersChanged();
+    expect(uiMock.closePanel).toHaveBeenCalledOnce();
+    expect(mapMock.markers.clearVehicles).toHaveBeenCalledOnce();
+    expect(mapMock.stopsLayer.reloadForProviders).toHaveBeenCalledOnce();
+    expect(refreshMock.notifyViewportChange).toHaveBeenCalledOnce();
+
+    s.selectedJid = null;
+    uiMock.closePanel.mockClear();
+    st._onProvidersChanged();
+    expect(uiMock.closePanel).not.toHaveBeenCalled();
+    expect(refreshMock.notifyViewportChange).toHaveBeenCalledTimes(2);
+
+    st.providers = [{ id: 'bw', label: 'BW' }];
+    st.current.disabledProviders = ['bw'];
+    s.selectedStop = { source: 'bw' };
+    uiMock.closePanel.mockClear();
+    st._onProvidersChanged();
+    expect(uiMock.closePanel).toHaveBeenCalledOnce();
+  });
+
+  it('treats a malformed sources response as an empty provider list', async () => {
+    apiMock.getSources.mockResolvedValueOnce({});
+    const { settings: st } = await freshInit(Object.create(null), 'complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(st.providers).toEqual([]);
+    expect(document.getElementById('setting-providers').hidden).toBe(true);
+  });
+
+  it('loads and renders the provider submenu', async () => {
+    apiMock.getSources.mockResolvedValue({
+      sources: [
+        { id: 'bw', label: 'Baden-Württemberg' },
+        { id: 'rmv', label: 'RMV' },
+      ],
+    });
+    const { settings: st } = await freshInit(Object.create(null), 'complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(st.providers).toHaveLength(2);
+    expect(document.getElementById('setting-providers').hidden).toBe(false);
+    expect(document.querySelectorAll('.provider-checkbox')).toHaveLength(2);
+  });
+
+  it('drops malformed provider entries and tolerates a failed fetch', async () => {
+    apiMock.getSources.mockResolvedValueOnce({
+      sources: [{ id: 'bw', label: 'BW' }, null, { id: 7, label: 'X' }, { id: 'rmv' }],
+    });
+    let result = await freshInit(Object.create(null), 'complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(result.settings.providers).toEqual([{ id: 'bw', label: 'BW' }]);
+
+    apiMock.getSources.mockRejectedValueOnce(new Error('offline'));
+    result = await freshInit(Object.create(null), 'complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(result.settings.providers).toEqual([]);
+    expect(document.getElementById('setting-providers').hidden).toBe(true);
+  });
+
+  it('re-applies persisted provider choices after the list loads', async () => {
+    localStorage.setItem(
+      'busradar_settings_v1',
+      JSON.stringify({ disabledProviders: ['rmv'], posMode: 'CALC' }),
+    );
+    apiMock.getSources.mockResolvedValue({
+      sources: [
+        { id: 'bw', label: 'BW' },
+        { id: 'rmv', label: 'RMV' },
+      ],
+    });
+    refreshMock.notifyViewportChange.mockClear();
+    await freshInit(Object.create(null), 'complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshMock.notifyViewportChange).toHaveBeenCalled();
+    expect(mapMock.stopsLayer.reloadForProviders).toHaveBeenCalled();
+    localStorage.removeItem('busradar_settings_v1');
   });
 });

@@ -10,4 +10,5 @@ export {
   getDelayText,
   decodePolyline,
   extractHafasMessages,
+  summarizeStopChanges,
 } from '../../static/state.js';

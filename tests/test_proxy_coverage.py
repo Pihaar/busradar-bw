@@ -1,17 +1,21 @@
 """Extended proxy endpoint tests with mocked HAFAS upstream for full coverage."""
 
+import json
 from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+import busradar_config
 from proxy import (
     StationBoardRequest,
     _calc_delay,
     _flatten_vehicles,
     _inflight,
     _journey_cache,
+    _legacy_line_search_request,
     _line_search_cache,
+    _line_search_request,
     _stationboard_cache,
     app,
     breaker,
@@ -289,6 +293,160 @@ class TestHafasCallMocked:
         assert resp.status_code == 502
 
 
+class TestLineSearchMultiSource:
+    def _configure(self, monkeypatch, sources):
+        monkeypatch.setenv("BUSRADAR_HAFAS_SOURCES", json.dumps(sources))
+        busradar_config.reset()
+        _line_search_cache.clear()
+
+    def _sources(self):
+        return [
+            {
+                "id": "bw",
+                "endpoint": "https://bw.example/m",
+                "aid": "B",
+                "bbox": [47.5, 7.5, 49.65, 10.1],
+                "products": {"bus": 32},
+            },
+            {
+                "id": "rmv",
+                "endpoint": "https://rmv.example/m",
+                "aid": "R",
+                "bbox": [49.3, 7.5, 51.6, 10.0],
+                "products": {"bus": [64, 128]},
+            },
+        ]
+
+    @staticmethod
+    def _veh(jid, line, lat, lon):
+        return {
+            "common": {
+                "prodL": [{"name": "Bus  " + line, "nameS": line}],
+                "locL": [],
+            },
+            "jnyL": [
+                {
+                    "jid": jid,
+                    "prodX": 0,
+                    "dirTxt": "X",
+                    "pos": {"x": round(lon * 1_000_000), "y": round(lat * 1_000_000)},
+                    "stopL": [],
+                }
+            ],
+        }
+
+    def test_line_search_request_without_bbox_is_none(self):
+        assert _line_search_request({}) is None
+        assert _legacy_line_search_request(None)["jnyFltrL"][0]["value"] == "32"
+
+    @pytest.mark.asyncio
+    async def test_single_source_with_bbox_uses_rect(self, client, monkeypatch):
+        self._configure(monkeypatch, [self._sources()[0]])
+        seen = {}
+
+        async def mock_hafas(request, method, req):
+            seen.update(req)
+            return self._veh("A", "721", 49.4, 8.6)
+
+        with patch("proxy._hafas_call_via_app", side_effect=mock_hafas):
+            resp = await client.get("/api/line_search?q=721")
+        assert resp.status_code == 200
+        assert "rect" in seen and seen["maxJny"] == 5000
+
+    @pytest.mark.asyncio
+    async def test_multi_source_merges_dedups_and_checks_requests(self, client, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        seen = {}
+
+        async def mock_hafas(request, method, req, source=None):
+            seen[source["id"]] = req
+            if source["id"] == "bw":
+                return self._veh("A", "721", 49.4, 8.6)
+            return self._veh("B", "721", 49.4001, 8.6001)
+
+        with patch("proxy._hafas_call_via_app", side_effect=mock_hafas):
+            resp = await client.get("/api/line_search?q=721")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["count"] == 1
+        assert data["vehicles"][0]["source"] == "bw"
+        assert seen["bw"]["jnyFltrL"][0]["value"] == "32"
+        assert seen["rmv"]["jnyFltrL"][0]["value"] == "192"
+        assert all("rect" in req and req["maxJny"] == 5000 for req in seen.values())
+
+    @pytest.mark.asyncio
+    async def test_multi_source_one_error_keeps_other(self, client, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+
+        async def mock_hafas(request, method, req, source=None):
+            if source["id"] == "bw":
+                return {"error": "upstream_error"}
+            return self._veh("B", "721", 49.4, 8.6)
+
+        with patch("proxy._hafas_call_via_app", side_effect=mock_hafas):
+            resp = await client.get("/api/line_search?q=721")
+        assert resp.status_code == 200
+        assert resp.json()["count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_multi_source_all_errors(self, client, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+
+        async def mock_hafas(request, method, req, source=None):
+            return {"error": "upstream_error"}
+
+        with patch("proxy._hafas_call_via_app", side_effect=mock_hafas):
+            resp = await client.get("/api/line_search?q=721")
+        assert resp.status_code == 502
+
+    @pytest.mark.asyncio
+    async def test_multi_source_skips_source_without_bbox(self, client, monkeypatch):
+        sources = self._sources()
+        sources[1].pop("bbox")
+        self._configure(monkeypatch, sources)
+        calls = []
+
+        async def mock_hafas(request, method, req, source=None):
+            calls.append(source["id"])
+            return self._veh("A", "721", 49.4, 8.6)
+
+        with patch("proxy._hafas_call_via_app", side_effect=mock_hafas):
+            resp = await client.get("/api/line_search?q=721")
+        assert resp.status_code == 200
+        assert calls == ["bw"]
+
+    @pytest.mark.asyncio
+    async def test_multi_source_no_bbox_uses_legacy_ring(self, client, monkeypatch):
+        sources = self._sources()
+        for src in sources:
+            src.pop("bbox")
+        self._configure(monkeypatch, sources)
+        seen = {}
+
+        async def mock_hafas(request, method, req, source=None):
+            seen.update(req)
+            return self._veh("A", "721", 49.4, 8.6)
+
+        with patch("proxy._hafas_call_via_app", side_effect=mock_hafas):
+            resp = await client.get("/api/line_search?q=721")
+        assert resp.status_code == 200
+        assert "ring" in seen and seen["ring"]["maxDist"] == 200_000
+
+    @pytest.mark.asyncio
+    async def test_multi_source_no_bbox_legacy_error(self, client, monkeypatch):
+        sources = self._sources()
+        for src in sources:
+            src.pop("bbox")
+        self._configure(monkeypatch, sources)
+
+        async def mock_hafas(request, method, req, source=None):
+            return {"error": "upstream_error"}
+
+        with patch("proxy._hafas_call_via_app", side_effect=mock_hafas):
+            resp = await client.get("/api/line_search?q=721")
+        assert resp.status_code == 502
+
+
 class TestGetStops:
     @pytest.fixture(autouse=True)
     def inject_stops(self):
@@ -310,7 +468,8 @@ class TestGetStops:
                     "extId": "2",
                     "platform": "",
                 },
-            ]
+            ],
+            "built_at": "2026-12-18T03:00:00",
         }
         yield
         app.state.stops_data = {"stops": []}
@@ -322,12 +481,22 @@ class TestGetStops:
         data = resp.json()
         assert data["count"] == 1
         assert data["stops"][0]["name"] == "TestStop"
+        assert data["builtAt"] == "2026-12-18T03:00:00"
 
     @pytest.mark.asyncio
     async def test_large_radius_returns_all(self, client):
         resp = await client.get("/api/stops?lat=49.42&lon=8.73&radius=20000")
         assert resp.status_code == 200
-        assert resp.json()["count"] == 2
+        data = resp.json()
+        assert data["count"] == 2
+        assert data["builtAt"] == "2026-12-18T03:00:00"
+
+    @pytest.mark.asyncio
+    async def test_built_at_absent_returns_null(self, client):
+        app.state.stops_data = {"stops": []}
+        resp = await client.get("/api/stops?lat=49.34&lon=8.66&radius=5000")
+        assert resp.status_code == 200
+        assert resp.json()["builtAt"] is None
 
 
 class TestSecurityHeaders:

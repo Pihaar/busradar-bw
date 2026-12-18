@@ -7,6 +7,7 @@ Pure unit-level (no real HAFAS), uses FastAPI TestClient via httpx.AsyncClient
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -172,6 +173,110 @@ class TestStreamViewport:
         assert sub.pos_mode == "REPORT_ONLY"
 
     @pytest.mark.asyncio
+    async def test_provider_selection_is_normalized_and_persisted(
+        self, client, fresh_registry, monkeypatch
+    ):
+        import busradar_config
+
+        monkeypatch.setattr(
+            busradar_config,
+            "bus_sources",
+            lambda: [
+                {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+                {"id": "rmv", "endpoint": "https://rmv.example/m", "aid": "R"},
+            ],
+        )
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        resp = await client.post(
+            "/api/stream/viewport",
+            content=(
+                '{"swLat":49.0,"swLon":8.0,"neLat":49.6,"neLon":9.0,'
+                '"sources":["rmv","unknown","rmv"]}'
+            ),
+            headers={
+                "Origin": "http://localhost:8000",
+                "Content-Type": "application/json",
+                "Cookie": f"__Host-busradar_sse={sub.connection_id}",
+            },
+        )
+        assert resp.status_code == 200
+        assert sub.enabled_sources == ("rmv",)
+
+        resp = await client.post(
+            "/api/stream/viewport",
+            content=('{"swLat":49.0,"swLon":8.0,"neLat":49.6,"neLon":9.0,"sources":[]}'),
+            headers={
+                "Origin": "http://localhost:8000",
+                "Content-Type": "application/json",
+                "Cookie": f"__Host-busradar_sse={sub.connection_id}",
+            },
+        )
+        assert resp.status_code == 200
+        assert sub.enabled_sources == ()
+
+    @pytest.mark.asyncio
+    async def test_null_provider_selection_means_all_sources(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        resp = await client.post(
+            "/api/stream/viewport",
+            content='{"swLat":49.0,"swLon":8.0,"neLat":49.6,"neLon":9.0,"sources":null}',
+            headers={
+                "Origin": "http://localhost:8000",
+                "Content-Type": "application/json",
+                "Cookie": f"__Host-busradar_sse={sub.connection_id}",
+            },
+        )
+        assert resp.status_code == 200
+        assert sub.enabled_sources is None
+
+    @pytest.mark.asyncio
+    async def test_provider_selection_change_pokes_only_this_subscriber(
+        self, client, fresh_registry, monkeypatch
+    ):
+        import busradar_config
+
+        monkeypatch.setattr(
+            busradar_config,
+            "bus_sources",
+            lambda: [{"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"}],
+        )
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        pokes = []
+
+        async def fake_poke(s):
+            pokes.append(s.connection_id)
+
+        monkeypatch.setattr(fanout, "poke", fake_poke)
+        resp = await client.post(
+            "/api/stream/viewport",
+            content='{"swLat":49.0,"swLon":8.0,"neLat":49.6,"neLon":9.0,"sources":["bw"]}',
+            headers={
+                "Origin": "http://localhost:8000",
+                "Content-Type": "application/json",
+                "Cookie": f"__Host-busradar_sse={sub.connection_id}",
+            },
+        )
+        assert resp.status_code == 200
+        assert pokes == [sub.connection_id]
+
+    @pytest.mark.asyncio
+    async def test_invalid_source_selection_returns_422(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        resp = await client.post(
+            "/api/stream/viewport",
+            content=(
+                '{"swLat":49.0,"swLon":8.0,"neLat":49.6,"neLon":9.0,'
+                '"sources":["' + ("x" * 201) + '"]}'
+            ),
+            headers={
+                "Origin": "http://localhost:8000",
+                "Content-Type": "application/json",
+                "Cookie": f"__Host-busradar_sse={sub.connection_id}",
+            },
+        )
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
     async def test_invalid_payload_returns_422(self, client, fresh_registry):
         sub = await fresh_registry.subscribe("127.0.0.1")
         # neLat <= swLat fails the cross-field validator
@@ -210,6 +315,158 @@ class TestStreamViewport:
                 assert r.json()["scope"] == "subscriber"
         assert accepted == 15  # per-subscriber burst
         assert rate_limited == 5
+
+
+# === POST /api/stream/trains ===
+
+
+class TestStreamTrains:
+    HEADERS = {"Origin": "http://localhost:8000", "Content-Type": "application/json"}
+
+    async def _headers(self, sub):
+        return {**self.HEADERS, "Cookie": f"__Host-busradar_sse={sub.connection_id}"}
+
+    @pytest.mark.asyncio
+    async def test_missing_origin_returns_403(self, client, fresh_registry):
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":true}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_missing_cookie_returns_401(self, client, fresh_registry):
+        resp = await client.post(
+            "/api/stream/trains", content='{"enabled":true}', headers=self.HEADERS
+        )
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_enable_sets_deadline_and_returns_remaining(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":true}',
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["enabled"] is True
+        assert 1798 <= body["remaining"] <= 1800
+        assert sub.trains_until is not None
+
+    @pytest.mark.asyncio
+    async def test_repeated_enable_does_not_extend_deadline(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        sub.trains_until = time.monotonic() + 100
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":true}',
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 200
+        assert 98 <= resp.json()["remaining"] <= 100
+        assert sub.trains_until <= time.monotonic() + 101
+
+    @pytest.mark.asyncio
+    async def test_expired_slot_can_be_reenabled(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        sub.trains_until = time.monotonic() - 1
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":true}',
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["remaining"] >= 1798
+        assert sub.trains_until is not None
+
+    @pytest.mark.asyncio
+    async def test_disable_clears_deadline(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        sub.trains_until = time.monotonic() + 100
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":false}',
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "enabled": False, "remaining": 0}
+        assert sub.trains_until is None
+
+    @pytest.mark.asyncio
+    async def test_restore_uses_the_remaining_slot(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":true,"remaining":120}',
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 200
+        assert 118 <= resp.json()["remaining"] <= 120
+        assert sub.trains_until is not None
+        assert sub.trains_until <= time.monotonic() + 121
+
+    @pytest.mark.asyncio
+    async def test_restore_does_not_extend_an_active_slot(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        sub.trains_until = time.monotonic() + 60
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":true,"remaining":1800}',
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 200
+        assert 58 <= resp.json()["remaining"] <= 60
+        assert sub.trains_until <= time.monotonic() + 61
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("remaining", [0, -1, 1801, "x"])
+    async def test_invalid_remaining_is_rejected(self, client, fresh_registry, remaining):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":true,"remaining":%s}'
+            % (f'"{remaining}"' if isinstance(remaining, str) else remaining),
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_invalid_payload_returns_422(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        resp = await client.post(
+            "/api/stream/trains",
+            content='{"enabled":null}',
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_per_subscriber(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        headers = await self._headers(sub)
+        accepted = limited = 0
+        for _ in range(20):
+            r = await client.post("/api/stream/trains", content='{"enabled":true}', headers=headers)
+            if r.status_code == 200:
+                accepted += 1
+            elif r.status_code == 429:
+                limited += 1
+        assert accepted == 15
+        assert limited == 5
+
+    @pytest.mark.asyncio
+    async def test_body_too_large_returns_413(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        big = '{"enabled":' + ("x" * 5000) + "}"
+        resp = await client.post(
+            "/api/stream/trains",
+            content=big,
+            headers=await self._headers(sub),
+        )
+        assert resp.status_code == 413
 
 
 # === POST /api/stream/select ===

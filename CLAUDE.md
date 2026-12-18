@@ -1,4 +1,4 @@
-# Busradar BW — Live-Bustracker für Baden-Württemberg
+# Busradar DE — Live-Bustracker für Busse und Züge in Deutschland
 
 ## Projektziel
 
@@ -267,13 +267,91 @@ Flask/Polling und ohne Docker. Aktuelle Dateiliste und Endpunkte stehen im READM
 - **Backend:** `proxy.py` (FastAPI + uvicorn + httpx) baut die HAFAS-Payloads
   selbst und liefert die Antworten cached, tick-aware und per Singleflight aus;
   ergänzt um `fanout.py` (Subscriber-Registry), `tick.py` (HAFAS-Tick-Erkennung),
-  `sse_handler.py` (SSE-Stream) und `stops_builder.py` (BW-weiter Stops-Cache).
+  `sse_handler.py` (SSE-Stream) und `stops_builder.py` (Stops-Cache der konfigurierten Quellen).
 - **Frontend:** Vanilla JS + Leaflet + OSM als PWA (Service Worker + Manifest).
   Kein Polling: der Server pusht Vehicles/journey/stationboard über eine
   persistente SSE-Connection, Viewport- und Auswahlwechsel fließen als kleine
   POSTs zurück.
 - **CORS:** Der HAFAS-Endpunkt sendet keine CORS-Header, daher der eigene Proxy
   (direkter Browser-Fetch scheitert).
+
+### Multi-Source (`BUSRADAR_HAFAS_SOURCES`)
+
+`BUSRADAR_HAFAS_SOURCES` ist ein JSON-Array. Jede Quelle trägt `id`, `endpoint`, `aid`,
+`client`, optional `ext`/`ver`, `bbox` als `[south, west, north, east]`, `products.bus`
+(int oder Bitmasken-Liste) und `report_only`. Ein Viewport fragt alle Quellen mit
+überschneidender `bbox` parallel ab; Treffer werden mit `source` getaggt und dedupliziert.
+Die `bbox` muss die **echte Datenabdeckung** beschreiben, nicht nur den offiziellen Verbundraum
+(RMV liefert z. B. bis Basel/Konstanz und Ulm). Der HAFAS-Ring nutzt die halbe Viewport-Diagonale,
+damit auch die Karten-Ecken abgedeckt sind.
+
+- **BW/NRW:** Bus-Maske `32`, `REPORT_ONLY` liefert rohe GPS-Positionen. Im Client-Modus
+  „Nur GPS“ (`posMode: REPORT_ONLY`) fragt der Server mit `trainPosMode: CALC_REPORT`: Fahrten
+  mit Report liefern rohe Report-Positionen, Fahrten ohne Report berechnete Fahrplanpositionen
+  (der Client zeigt sie wegen `delay: null` grau). RMV/Saar werden im Modus „Nur GPS“ weiterhin
+  übersprungen.
+- **RMV:** Bus-Maske `192` (64+128), **Saar:** Bus-Maske `128`; beide liefern nur mit
+  `CALC` Positionen (`CALC_REPORT` entspricht dort `CALC`).
+- **Auswahl:** `JourneyDetails` probiert die Quellen bis zum ersten Erfolg;
+  `StationBoard` routet über die `X=`/`Y=`-Koordinaten der LID und nimmt das erste
+  nicht-leere Board.
+- **Stops:** Der Stops-Cache scannt die Primärquelle wie bisher (5-km-Grid) und die
+  Zusatzquellen mit einem 10-km-Grid. Deren `LocGeoPos` liefert `gidL: null`, wird also
+  ohne `b×`-Pflicht geparst. `/api/stops` und `/api/search` führen `source` mit. Der
+  Server-Rebuild ersetzt `stops_cache.json` vollständig; `/api/stops` liefert `builtAt`
+  (`built_at`). Der Builder vergleicht einen order-unabhängigen `content_hash` und behält
+  `built_at` bei unveränderten Stops bei; `checked_at` wird bei jedem erfolgreichen Rebuild
+  aktualisiert und steuert die 3-Uhr-Stale-Prüfung. Der Client speichert `builtAt` mit dem
+  localStorage-Cache, verwirft bei geändertem `builtAt` alle Server-Cache-Halte (Map +
+  localStorage) und entfernt zusätzlich bei jeder `/api/stops`-Antwort nicht mehr gelieferte
+  Server-Cache-Halte im Abfrage-Radius (`_syncServerCacheVersion`, `_pruneMissingStops`).
+- **Line-Search:** `/api/line_search` fragt pro Quelle ein `rect` über deren `bbox`
+  (`maxJny: 5000`) ab und dedupliziert. DB-Regio-Endpunkte kappen selbst bei 1000
+  Fahrzeugen; bei mehr als 1000 aktiven Bussen einer DB-Quelle wäre eine Tile-Abfrage
+  nötig.
+- **Dedup:** primär über die JID-Fahrtdaten (Linie, Datum, Start-/Endzeit); der Datensatz mit
+  Echtzeit gewinnt. Fahrzeuge derselben Quelle werden weder über die Fahrtdaten noch über die
+  Positionsnähe zusammengelegt (mehrere Busse einer Linie können gleichzeitig starten).
+  Fallback ist Linie + 75 m Positionsabstand zwischen verschiedenen Quellen für Fahrzeuge ohne
+  diese Felder. In Heidelberg lieferten BW und RMV dieselben Busse auf Linie 721 (8,9 m), 722
+  (45 m) und 717 (59 m) — bei abweichenden Zieltexten. Bei stark abweichenden CALC-Positionen
+  (z. B. 2,3 km) greift nur der JID-Schlüssel. Die Abfahrtstafel dedupliziert im Client nur
+  exakte JID+Zeit-Duplikate, nicht gleiche Linie/Zeit/Ziel.
+- **Provider-Auswahl:** `GET /api/sources` liefert die Bus-Quellen (ohne Zugquelle) mit Label und
+  Feed-Status. Das Settings-Untermenü „Datenprovider“ schreibt die abgewählten IDs in
+  `settings.disabledProviders` (localStorage). Der Viewport-POST trägt `sources`; der Server
+  normalisiert gegen die konfigurierten IDs und fragt nur die aktiven Quellen ab
+  (`Subscriber.enabled_sources`, eigener Cache-Key). Default: alle aktiv; `sources: []` = keine.
+  Stops-Marker und Suche filtern ebenfalls nach `source`; beim Umschalten werden die
+  Stop-Marker neu geladen. Die Zugquelle bleibt unabhängig vom Provider-Menü.
+- **Feed-Health:** Der Server führt pro Bus-Quelle den Status `ok`, `stale`, `no_live`, `error`
+  oder `unknown` anhand von `planrtTS`, den Livedaten-Fahrzeugen der letzten Antwort und
+  Upstream-Fehlern (`_record_feed_health`, `_record_feed_error`, `feed_health_snapshot`).
+  Jeder Vehicles-Payload trägt `feeds`; `/api/sources` liefert denselben Stand. `planrtTS`
+  älter als 10 min → `stale`; fehlendes `planrtTS` mit Fahrzeugen ohne Livedaten → `no_live`;
+  Upstream-Fehler → `error` (letztes `lastRealtime` bleibt erhalten). Betroffene
+  Provider-Zeilen zeigen eine Warnung, der Statusbereich listet nur Warnungen aktiver Provider.
+
+### Zugtracking
+
+Züge sind ein separates, opt-in Layer (`role: "trains"` in `BUSRADAR_HAFAS_SOURCES`, db-smartrbl,
+`trainPosMode: CALC`, Schienenfilter 31). Der Bus-Router, die Line-Search und der Stops-Builder
+ignorieren die Train-Source. `POST /api/stream/trains` schaltet den Layer pro SSE-Client für
+maximal 30 Minuten ein; der Server hält die Deadline (`Subscriber.trains_until`), wiederholtes
+Einschalten verlängert sie nicht. Ohne aktive Deadline wird nicht gepollt; ein Snapshot wird pro
+quantisiertem Viewport/Tick geteilt. Der Client zeigt A2-Marker (32 × 32 px, abgerundetes Quadrat,
+nur Linientext, Delay-Farbe, Bearing-Pfeil hinter dem Text; lange Linienlabels werden kleiner
+gesetzt), einen Countdown und schaltet nach Ablauf automatisch ab. Standard ist aus.
+`trainPosMode: CALC` liefert für Züge berechnete, keine
+rohen GPS-Positionen: db-smartrbl hat für Schienenfahrzeuge keinen Modus mit Report-Positionen
+(Report-Modi liefern dort nur Busse, cls 32). `CALC`, `CALC_ONLY` und `CALC_REPORT` sind für Züge
+positionsgleich; `CALC_REPORT` bringt kein Roh-GPS. `JourneyDetails` akzeptiert `trainPosMode`
+nicht und liefert eine eigene berechnete Position. Im Positionsmodus „Nur GPS“ wird der Zug-Layer
+deshalb deaktiviert. Der Client persistiert `{until: epoch_ms}` unter
+`busradar_train_state_v1`; nach einem Reload sendet er die Restlaufzeit an
+`POST /api/stream/trains` (`remaining`, serverseitig auf 30 min geklemmt) und setzt Countdown/Marker
+fort, statt einen neuen Slot zu starten. Die Fahrtliste labelt interne
+HAFAS-Werte als Zugnummer, Fahrzeugumlauf und Kursabschnitt.
 
 ### Verspätungs-Farbcodierung (`getDelayClass` in `state.js`)
 

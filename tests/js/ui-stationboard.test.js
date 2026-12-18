@@ -99,10 +99,19 @@ describe('ui.renderDepartures — rows & formatting', () => {
     expect(ui.departureList.querySelector('.departure-line').textContent).toBe('?');
   });
 
-  it('dedups identical prodX|time|dir entries', () => {
+  it('keeps distinct JIDs that share prodX, time and direction', () => {
     const data = depData([
       { jid: 'A', prodX: 0, dirTxt: 'X', stbStop: { dTimeS: '120000' } },
       { jid: 'B', prodX: 0, dirTxt: 'X', stbStop: { dTimeS: '120000' } },
+    ]);
+    ui.renderDepartures(data, null);
+    expect(ui.departureList.querySelectorAll('.departure-item').length).toBe(2);
+  });
+
+  it('dedups an exact duplicate JID/time entry', () => {
+    const data = depData([
+      { jid: 'A', prodX: 0, dirTxt: 'X', stbStop: { dTimeS: '120000' } },
+      { jid: 'A', prodX: 0, dirTxt: 'X', stbStop: { dTimeS: '120000' } },
     ]);
     ui.renderDepartures(data, null);
     expect(ui.departureList.querySelectorAll('.departure-item').length).toBe(1);

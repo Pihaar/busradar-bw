@@ -46,6 +46,7 @@ vi.mock('../../static/ui.js', () => ({ ui: uiMock }));
 const apiMock = {
   subscribeBoard: vi.fn(() => Promise.resolve({})),
   selectStream: vi.fn(() => Promise.resolve({})),
+  setTrains: vi.fn(() => Promise.resolve({ ok: true, enabled: true, remaining: 1800 })),
 };
 vi.mock('../../static/api.js', () => ({
   trackedFetch: (...a) => window.fetch(...a),
@@ -53,9 +54,11 @@ vi.mock('../../static/api.js', () => ({
 }));
 
 const markersMock = { updateAll: vi.fn(), _lastVisibleCount: null };
+const trainMarkersMock = { updateAll: vi.fn(), clear: vi.fn() };
 const stopsLayerMock = { update: vi.fn() };
 vi.mock('../../static/map.js', () => ({
   markers: markersMock,
+  trainMarkers: trainMarkersMock,
   stopsLayer: stopsLayerMock,
   startLocationWatch: vi.fn(),
   stopLocationWatch: vi.fn(),
@@ -72,11 +75,12 @@ const statusMock = {
   showPersistentError: vi.fn(),
   clearPersistentError: vi.fn(),
   announce: vi.fn(),
+  updateFeedWarning: vi.fn(),
   formatStatusText: vi.fn(() => 'status-text'),
 };
 vi.mock('../../static/status.js', () => statusMock);
 
-const { startStream, refresh, _suspendStream, busradarDump } =
+const { startStream, refresh, _suspendStream, busradarDump, setTrainTracking } =
   await import('../../static/refresh.js');
 const { state, settings } = await import('../../static/state.js');
 
@@ -126,13 +130,19 @@ beforeEach(() => {
   uiMock.detailDelay = {};
   for (const fn of Object.values(statusMock)) if (fn.mockClear) fn.mockClear();
   apiMock.selectStream.mockClear();
+  apiMock.setTrains.mockClear();
   markersMock.updateAll.mockClear();
+  trainMarkersMock.updateAll.mockClear();
+  trainMarkersMock.clear.mockClear();
   markersMock._lastVisibleCount = null;
   stopsLayerMock.update.mockClear();
 
   // Reset the state the handlers read/write.
   state.map = null;
   state.vehicles = new Map();
+  state.trains = new Map();
+  state.trainsEnabled = false;
+  state.trainsUntil = 0;
   state.allStops = new Map();
   state.lastUpdate = null;
   state.consecutiveErrors = 0;
@@ -154,7 +164,9 @@ beforeEach(() => {
   state.serverTimeStamp = null;
   state._lastBusCount = 0;
   state._errorUntil = 0;
-  settings.current = { posMode: 'CALC', showLocation: false };
+  settings.current = { posMode: 'CALC', showLocation: false, disabledProviders: [] };
+  settings.providers = [];
+  localStorage.removeItem('busradar_train_state_v1');
   delete window.__busradarVerbose;
 });
 
@@ -874,5 +886,217 @@ describe('Runde 2 dump/log paths that need a live _es', () => {
     expect(state._sseLog).toHaveLength(120);
     expect(state._sseLog[state._sseLog.length - 1].type).toBe('vehicles'); // newest kept
     expect(state._sseLog[0].t).toBe(1); // entry t=0 shifted out
+  });
+});
+
+describe('train SSE layer', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div id="hint-trains" hidden></div>';
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('enables the layer and renders markers', () => {
+    startStream();
+    instances[0].fire(
+      'trains',
+      JSON.stringify({ enabled: true, remaining: 1800, trains: [{ jid: 'T1' }] }),
+    );
+    expect(state.trainsEnabled).toBe(true);
+    expect(trainMarkersMock.updateAll).toHaveBeenCalledWith([{ jid: 'T1' }]);
+    expect(document.getElementById('hint-trains').hidden).toBe(false);
+  });
+
+  it('restores a still-valid train deadline on subscribe', async () => {
+    const until = Date.now() + 120000;
+    localStorage.setItem('busradar_train_state_v1', JSON.stringify({ until }));
+    apiMock.setTrains.mockResolvedValueOnce({ ok: true, enabled: true, remaining: 120 });
+    startStream();
+    instances[0].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.setTrains).toHaveBeenCalledWith(true, 120);
+    expect(state.trainsEnabled).toBe(true);
+    expect(state.trainsUntil).toBeGreaterThan(Date.now());
+    expect(JSON.parse(localStorage.getItem('busradar_train_state_v1')).until).toBeGreaterThan(
+      Date.now(),
+    );
+  });
+
+  it('restores with the locally computed remainder when the response omits remaining', async () => {
+    const until = Date.now() + 90000;
+    localStorage.setItem('busradar_train_state_v1', JSON.stringify({ until }));
+    apiMock.setTrains.mockResolvedValueOnce({ ok: true, enabled: true });
+    startStream();
+    instances[0].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.setTrains).toHaveBeenCalledWith(true, 90);
+    expect(state.trainsEnabled).toBe(true);
+  });
+
+  it('does not restore train tracking in GPS-only mode', async () => {
+    localStorage.setItem('busradar_train_state_v1', JSON.stringify({ until: Date.now() + 60000 }));
+    settings.current.posMode = 'REPORT_ONLY';
+    startStream();
+    instances[0].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.setTrains).not.toHaveBeenCalled();
+    expect(localStorage.getItem('busradar_train_state_v1')).toBeNull();
+  });
+
+  it('does not restore an expired train deadline', async () => {
+    localStorage.setItem('busradar_train_state_v1', JSON.stringify({ until: Date.now() - 1000 }));
+    startStream();
+    instances[0].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.setTrains).not.toHaveBeenCalled();
+    expect(localStorage.getItem('busradar_train_state_v1')).toBeNull();
+  });
+
+  it('restores on a reconnect when the local layer is already enabled', async () => {
+    state.trainsEnabled = true;
+    state.trainsUntil = Date.now() + 60000;
+    apiMock.setTrains.mockResolvedValueOnce({ ok: true, enabled: true, remaining: 60 });
+    startStream();
+    instances[0].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.setTrains).toHaveBeenCalledWith(true, 60);
+  });
+
+  it('clears local train state when the restore request fails or is rejected', async () => {
+    localStorage.setItem('busradar_train_state_v1', JSON.stringify({ until: Date.now() + 60000 }));
+    apiMock.setTrains.mockRejectedValueOnce(new Error('offline'));
+    startStream();
+    instances[0].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.trainsEnabled).toBe(false);
+    expect(localStorage.getItem('busradar_train_state_v1')).not.toBeNull();
+
+    localStorage.setItem('busradar_train_state_v1', JSON.stringify({ until: Date.now() + 60000 }));
+    apiMock.setTrains.mockResolvedValueOnce({ ok: true, enabled: false, remaining: 0 });
+    startStream();
+    instances[1].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.trainsEnabled).toBe(false);
+    expect(localStorage.getItem('busradar_train_state_v1')).toBeNull();
+  });
+
+  it('ignores malformed persisted train state', async () => {
+    localStorage.setItem('busradar_train_state_v1', '{bad');
+    startStream();
+    instances[0].fire('subscribe', '{}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.setTrains).not.toHaveBeenCalled();
+  });
+
+  it('enabled event without remaining keeps the current deadline and renders', () => {
+    state.trainsEnabled = true;
+    state.trainsUntil = Date.now() + 60000;
+    startStream();
+    instances[0].fire('trains', JSON.stringify({ enabled: true, trains: [] }));
+    expect(trainMarkersMock.updateAll).toHaveBeenCalledWith([]);
+    expect(state.trainsEnabled).toBe(true);
+  });
+
+  it('ignores train payloads in REPORT_ONLY and clears the layer', () => {
+    const saved = settings.current;
+    settings.current = { posMode: 'REPORT_ONLY', interpolation: false };
+    state.trainsEnabled = true;
+    startStream();
+    instances[0].fire('trains', JSON.stringify({ enabled: true, trains: [{ jid: 'T1' }] }));
+    expect(state.trainsEnabled).toBe(false);
+    expect(trainMarkersMock.clear).toHaveBeenCalled();
+    expect(trainMarkersMock.updateAll).not.toHaveBeenCalled();
+    settings.current = saved;
+  });
+
+  it('ignores malformed JSON', () => {
+    startStream();
+    instances[0].fire('trains', '{not json');
+    expect(trainMarkersMock.updateAll).not.toHaveBeenCalled();
+  });
+
+  it('expired event clears markers and announces', () => {
+    state.trainsEnabled = true;
+    startStream();
+    instances[0].fire('trains', JSON.stringify({ enabled: false, expired: true, trains: [] }));
+    expect(trainMarkersMock.clear).toHaveBeenCalled();
+    expect(state.trainsEnabled).toBe(false);
+    expect(statusMock.announce).toHaveBeenCalled();
+  });
+
+  it('setTrainTracking(true) applies remaining and counts down to auto-off', async () => {
+    apiMock.setTrains.mockResolvedValueOnce({ ok: true, enabled: true, remaining: 2 });
+    await setTrainTracking(true);
+    expect(state.trainsEnabled).toBe(true);
+    expect(apiMock.setTrains).toHaveBeenCalledWith(true);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(state.trainsEnabled).toBe(false);
+    expect(trainMarkersMock.clear).toHaveBeenCalled();
+    expect(statusMock.announce).toHaveBeenCalled();
+  });
+
+  it('setTrainTracking(true) handles a zero remaining value', async () => {
+    apiMock.setTrains.mockResolvedValueOnce({ ok: true, enabled: true, remaining: 0 });
+    await setTrainTracking(true);
+    expect(state.trainsEnabled).toBe(false);
+    expect(state.trainsUntil).toBe(0);
+  });
+
+  it('handles enabled events without a trains array', () => {
+    startStream();
+    instances[0].fire('trains', JSON.stringify({ enabled: true, remaining: 60 }));
+    expect(trainMarkersMock.updateAll).toHaveBeenCalledWith([]);
+  });
+
+  it('tick handles a missing hint and a second enable clears the old timer', async () => {
+    document.body.innerHTML = '';
+    apiMock.setTrains.mockResolvedValue({ ok: true, enabled: true, remaining: 60 });
+    await setTrainTracking(true);
+    await setTrainTracking(true);
+    expect(state.trainsEnabled).toBe(true);
+  });
+
+  it('works without settings._updateGroup', async () => {
+    const saved = settings._updateGroup;
+    settings._updateGroup = undefined;
+    try {
+      apiMock.setTrains.mockResolvedValue({ ok: true, enabled: true, remaining: 60 });
+      await setTrainTracking(true);
+      await setTrainTracking(false);
+    } finally {
+      settings._updateGroup = saved;
+    }
+    expect(state.trainsEnabled).toBe(false);
+  });
+
+  it('disable swallows a failed POST', async () => {
+    apiMock.setTrains.mockRejectedValueOnce(new Error('offline'));
+    await setTrainTracking(false);
+    expect(apiMock.setTrains).toHaveBeenCalledWith(false);
+  });
+
+  it('setTrainTracking(false) clears locally and posts disable', async () => {
+    state.trainsEnabled = true;
+    await setTrainTracking(false);
+    expect(apiMock.setTrains).toHaveBeenCalledWith(false);
+    expect(trainMarkersMock.clear).toHaveBeenCalled();
+    expect(state.trainsEnabled).toBe(false);
+  });
+
+  it('setTrainTracking failure reverts and announces', async () => {
+    apiMock.setTrains.mockRejectedValueOnce(new Error('nope'));
+    await setTrainTracking(true);
+    expect(state.trainsEnabled).toBe(false);
+    expect(statusMock.announce).toHaveBeenCalled();
+  });
+
+  it('disable works without a hint element', () => {
+    document.body.innerHTML = '';
+    state.trainsEnabled = true;
+    startStream();
+    instances[0].fire('trains', JSON.stringify({ enabled: false, expired: true }));
+    expect(trainMarkersMock.clear).toHaveBeenCalled();
   });
 });

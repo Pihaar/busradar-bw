@@ -49,7 +49,7 @@ vi.mock('../../static/ui.js', () => ({
   ui: { selectJourney: vi.fn(), showStationBoard: vi.fn(), closePanel: vi.fn() },
 }));
 
-const { markers, withCartoKey } = await import('../../static/map.js');
+const { markers, trainMarkers, withCartoKey } = await import('../../static/map.js');
 const { state, settings } = await import('../../static/state.js');
 const { ui } = await import('../../static/ui.js');
 const { CONFIG } = await import('../../static/config.js');
@@ -91,6 +91,147 @@ describe('markers.createIcon', () => {
     const html = L.divIcon.mock.calls[0][0].html;
     expect(html).not.toContain('bus-marker__arrow');
     expect(html).toContain('bus-marker--major-delay');
+  });
+});
+
+describe('trainMarkers', () => {
+  beforeEach(() => {
+    state.map = { getBounds: () => bbox, getZoom: () => 15 };
+    state.trains.clear();
+    state.trainLayer = null;
+    state.selectedJid = null;
+    settings.current = { interpolation: false, lang: 'de', posMode: 'CALC' };
+    L.marker.mockClear();
+    L.layerGroup.mockClear();
+  });
+
+  it('createIcon renders A2 square, line text and optional bearing arrow', () => {
+    trainMarkers.createIcon({ line: 'RE 14', delay: 0, _bearing: 90 });
+    let opts = L.divIcon.mock.calls.at(-1)[0];
+    let html = opts.html;
+    expect(html).toContain('train-marker--ontime');
+    expect(html).toContain('train-marker__arrow');
+    expect(html).toContain('rotate(90deg)');
+    expect(html).toContain('>RE 14<');
+    expect(opts.iconSize).toEqual([32, 32]);
+    expect(opts.iconAnchor).toEqual([16, 16]);
+    trainMarkers.createIcon({ line: 'RB 71', delay: 8, _bearing: null });
+    opts = L.divIcon.mock.calls.at(-1)[0];
+    html = opts.html;
+    expect(html).toContain('train-marker--major-delay');
+    expect(html).not.toContain('train-marker__arrow');
+  });
+
+  it('createIcon shrinks long line labels and tolerates a missing line', () => {
+    trainMarkers.createIcon({ line: 'ICE 770', delay: 0, _bearing: null });
+    expect(L.divIcon.mock.calls.at(-1)[0].html).toContain('train-marker--long');
+    trainMarkers.createIcon({ line: null, delay: 0, _bearing: null });
+    expect(L.divIcon.mock.calls.at(-1)[0].html).toContain('train-marker__line');
+  });
+
+  it('updateAll creates, updates, selects and removes markers', () => {
+    const train = { jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 };
+    trainMarkers.updateAll([train]);
+    expect(state.trains.size).toBe(1);
+    const marker = state.trains.get('T1').marker;
+    expect(L.marker).toHaveBeenCalledOnce();
+    marker._clickCbs[0]();
+    expect(ui.selectJourney).toHaveBeenCalledWith(train);
+
+    const moved = { ...train, lat: 49.351, lon: 8.651, delay: 8, line: 'RE2' };
+    trainMarkers.updateAll([moved]);
+    expect(marker.setLatLng).toHaveBeenCalledWith([49.351, 8.651]);
+    expect(marker.setIcon).toHaveBeenCalled();
+    expect(state.trains.get('T1').data.line).toBe('RE2');
+
+    trainMarkers.updateAll([]);
+    expect(marker.remove).toHaveBeenCalled();
+    expect(state.trains.size).toBe(0);
+  });
+
+  it('animates a moved train when interpolation is on', () => {
+    const raf = vi.fn(() => 99);
+    globalThis.requestAnimationFrame = raf;
+    globalThis.cancelAnimationFrame = vi.fn();
+    settings.current = { interpolation: true, lang: 'de', posMode: 'CALC' };
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    raf.mockClear();
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.351, lon: 8.651, delay: 0 }]);
+    expect(raf).toHaveBeenCalled();
+  });
+
+  it('skips invalid and off-bbox trains, but keeps the selected off-bbox one', () => {
+    trainMarkers.updateAll([{ line: 'X', lat: 49.35, lon: 8.65 }]);
+    expect(L.marker).not.toHaveBeenCalled();
+    trainMarkers.updateAll([{ jid: 'far', line: 'X', lat: 50, lon: 9, delay: null }]);
+    expect(L.marker).not.toHaveBeenCalled();
+    state.selectedJid = 'far2';
+    trainMarkers.updateAll([{ jid: 'far2', line: 'X', lat: 50, lon: 9, delay: null }]);
+    expect(L.marker).toHaveBeenCalledOnce();
+  });
+
+  it('removes an existing marker when the train moves off-bbox', () => {
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    const marker = state.trains.get('T1').marker;
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 50, lon: 9, delay: 0 }]);
+    expect(marker.remove).toHaveBeenCalled();
+    expect(state.trains.size).toBe(0);
+  });
+
+  it('keeps the previous bearing when the position is unchanged', () => {
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    state.trains.get('T1').data._bearing = 42;
+    state.trains.get('T1').marker._ll = { lat: 49.35, lng: 8.65 };
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    expect(state.trains.get('T1').data._bearing).toBe(42);
+  });
+
+  it('does nothing without a map layer', () => {
+    state.map = null;
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65 }]);
+    expect(state.trains.size).toBe(0);
+  });
+
+  it('uses infinite bounds when a cached layer exists without a map', () => {
+    state.map = null;
+    state.trainLayer = L.layerGroup();
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    expect(state.trains.size).toBe(1);
+    trainMarkers.clear();
+  });
+
+  it('handles a falsy previous bearing and a missing click entry', () => {
+    ui.selectJourney.mockClear();
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    const entry = state.trains.get('T1');
+    entry.marker._ll = { lat: 49.35, lng: 8.65 };
+    entry.data._bearing = 0;
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    expect(state.trains.get('T1').data._bearing).toBeNull();
+    const marker = entry.marker;
+    state.trains.delete('T1');
+    marker._clickCbs[0]();
+    expect(ui.selectJourney).not.toHaveBeenCalled();
+  });
+
+  it('clear tolerates entries without a marker', () => {
+    state.trains.set('bad', { data: {} });
+    trainMarkers.clear();
+    expect(state.trains.size).toBe(0);
+  });
+
+  it('clear removes every train marker and cancels its animation', () => {
+    const cancel = vi.fn();
+    globalThis.cancelAnimationFrame = cancel;
+    state.map = { getBounds: () => bbox };
+    trainMarkers.updateAll([{ jid: 'T1', line: 'RE1', lat: 49.35, lon: 8.65, delay: 0 }]);
+    const entry = state.trains.get('T1');
+    entry._animFrame = 7;
+    const marker = entry.marker;
+    trainMarkers.clear();
+    expect(cancel).toHaveBeenCalledWith(7);
+    expect(marker.remove).toHaveBeenCalled();
+    expect(state.trains.size).toBe(0);
   });
 });
 
@@ -180,6 +321,20 @@ describe('markers.animateMarker', () => {
 
   it('jumps directly (setLatLng) when interpolation is off', () => {
     settings.current.interpolation = false;
+    const entry = { marker: makeMarkerMock({ lat: 49.3, lng: 8.6 }) };
+    markers.animateMarker(entry, [49.35, 8.65]);
+    expect(entry.marker.setLatLng).toHaveBeenCalledWith([49.35, 8.65]);
+  });
+
+  it('jumps directly when settings are not hydrated yet', () => {
+    settings.current = null;
+    const entry = { marker: makeMarkerMock({ lat: 49.3, lng: 8.6 }) };
+    markers.animateMarker(entry, [49.35, 8.65]);
+    expect(entry.marker.setLatLng).toHaveBeenCalledWith([49.35, 8.65]);
+  });
+
+  it('jumps directly when no map is available', () => {
+    state.map = null;
     const entry = { marker: makeMarkerMock({ lat: 49.3, lng: 8.6 }) };
     markers.animateMarker(entry, [49.35, 8.65]);
     expect(entry.marker.setLatLng).toHaveBeenCalledWith([49.35, 8.65]);

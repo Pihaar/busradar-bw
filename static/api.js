@@ -267,6 +267,36 @@ export var api = {
     return _selectStreamImpl(type, id, boardType, dur);
   },
 
+  // Bus providers for the settings submenu. Labels come from the server so a
+  // new source only needs a `label` (or a readable id) in the environment.
+  getSources: function () {
+    return trackedFetch(CONFIG.apiBase + '/sources', {
+      credentials: 'same-origin',
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  },
+
+  // Opt-in train layer. The server owns the 30-minute deadline; the returned
+  // `remaining` is used for the client countdown. On a page reload the client
+  // sends the still-valid remainder so the server does not grant a fresh slot.
+  setTrains: function (enabled, remaining) {
+    var body = { enabled: !!enabled };
+    if (enabled && remaining != null) {
+      body.remaining = Math.max(1, Math.min(1800, Math.round(remaining)));
+    }
+    return trackedFetch(CONFIG.apiBase + '/stream/trains', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      credentials: 'same-origin',
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  },
+
   // Subscribe the SSE stream to a stationboard's REALTIME window. The initial
   // board is fetched whole (dur=1440) and paginated client-side, but the SSE
   // push only needs to keep the near-term fresh, so it is ALWAYS subscribed at
