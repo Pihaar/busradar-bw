@@ -1134,6 +1134,7 @@ html, body {
 
 .stop-status--cancelled { color: var(--color-major-delay); }
 .stop-status--additional { color: var(--color-delayed); }
+.stop-status--changed { color: var(--color-delayed); }
 
 /* === LOADING / EMPTY STATES === */
 .load-more-item {

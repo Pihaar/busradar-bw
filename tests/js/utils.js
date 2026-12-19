@@ -11,4 +11,5 @@ export {
   decodePolyline,
   extractHafasMessages,
   summarizeStopChanges,
+  collapseReplacementStops,
 } from '../../static/state.js';

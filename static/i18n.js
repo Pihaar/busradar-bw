@@ -50,6 +50,9 @@
   de.stop_additional = 'Zusatzhalt';
   en.stop_additional = 'Extra stop';
 
+  de.stop_changed = 'Halt geändert';
+  en.stop_changed = 'Stop changed';
+
   de.hafas_train_number = 'Zugnummer';
   en.hafas_train_number = 'Train number';
 

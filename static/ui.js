@@ -15,6 +15,7 @@ import {
   getDelayText,
   extractHafasMessages,
   summarizeStopChanges,
+  collapseReplacementStops,
   SSE_BOARD_DUR,
 } from './state.js';
 import { api, urlState, trackedFetch } from './api.js';
@@ -1089,9 +1090,10 @@ export var ui = {
 
   renderJourneyStops: function (data) {
     var journey = data.journey || {};
-    var stopL = journey.stopL || [];
+    var rawStopL = journey.stopL || [];
     var common = data.common || {};
     var locL = common.locL || [];
+    var stopL = collapseReplacementStops(common, rawStopL);
 
     var oldMsgContainer = this.stopList.parentNode.querySelector('.journey-msg-container');
     if (oldMsgContainer) oldMsgContainer.remove();
@@ -1108,8 +1110,8 @@ export var ui = {
       this.stopList.appendChild(progressEl);
     }
 
-    var msgs = extractHafasMessages(common, journey.msgL, stopL);
-    var stopChanges = summarizeStopChanges(common, stopL);
+    var msgs = extractHafasMessages(common, journey.msgL, rawStopL);
+    var stopChanges = summarizeStopChanges(common, rawStopL);
     var banners = msgs.journeyLevel.slice();
     var replacedSet = Object.create(null);
     stopChanges.replaced.forEach(function (name) {
@@ -1153,12 +1155,14 @@ export var ui = {
       var locIdx = stop.locX != null ? stop.locX : -1;
       var loc = locIdx >= 0 && locIdx < locL.length ? locL[locIdx] : {};
 
+      var isChanged = !!stop.isChanged;
       var isCancelled = !!(stop.dCncl || stop.aCncl || stop.isCncl);
-      var isAdditional = !!stop.isAdd;
+      var isAdditional = !!stop.isAdd && !isChanged;
 
       var li = document.createElement('li');
       li.className =
         'stop-item' +
+        (isChanged ? ' stop-item--changed' : '') +
         (isCancelled ? ' stop-item--cancelled' : '') +
         (isAdditional ? ' stop-item--additional' : '');
 
@@ -1213,11 +1217,19 @@ export var ui = {
       info.appendChild(nameEl);
       info.appendChild(timesEl);
 
-      if (isCancelled || isAdditional) {
+      if (isChanged || isCancelled || isAdditional) {
         var statusEl = document.createElement('div');
-        statusEl.className =
-          'stop-status ' + (isCancelled ? 'stop-status--cancelled' : 'stop-status--additional');
-        statusEl.textContent = isCancelled ? t('stop_cancelled') : t('stop_additional');
+        var statusClass = isChanged
+          ? 'stop-status--changed'
+          : isCancelled
+            ? 'stop-status--cancelled'
+            : 'stop-status--additional';
+        statusEl.className = 'stop-status ' + statusClass;
+        statusEl.textContent = isChanged
+          ? t('stop_changed')
+          : isCancelled
+            ? t('stop_cancelled')
+            : t('stop_additional');
         info.appendChild(statusEl);
       }
 
@@ -1396,7 +1408,8 @@ export var ui = {
 
   updateJourneyStopDelays: function (data) {
     var journey = data.journey || {};
-    var stopL = journey.stopL || [];
+    var common = data.common || {};
+    var stopL = collapseReplacementStops(common, journey.stopL || []);
 
     // If the stop set changed structurally since the DOM was built, the
     // positional patch below would write times/passed-state into misaligned

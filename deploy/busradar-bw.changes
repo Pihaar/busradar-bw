@@ -1,4 +1,13 @@
 -------------------------------------------------------------------
+Sat Dec 19 10:01:08 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- Journey stops: collapse HAFAS's cancelled-stop plus added-replacement
+  pair into one "Halt geändert" row with the replacement's times instead
+  of showing contradictory "Halt entfällt" and "Zusatzhalt" entries for
+  the same station. Genuine cancellations and additional stops keep their
+  own labels.
+
+-------------------------------------------------------------------
 Sat Dec 19 09:55:00 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - Stops: keep rail/SEV platforms as station anchors while filtering by

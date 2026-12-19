@@ -256,7 +256,7 @@ describe('ui.renderJourneyStops', () => {
     expect(ui.stopList.querySelector('.stop-msg')).not.toBeNull();
   });
 
-  it('names cancelled stops and marks cancelled/added stop rows', () => {
+  it('collapses a cancelled stop and its added replacement into one changed row', () => {
     const data = {
       journey: {
         stopL: [
@@ -272,10 +272,54 @@ describe('ui.renderJourneyStops', () => {
     expect(banner.textContent).toContain('Halt geändert: B');
     expect(banner.textContent).not.toContain('Halt entfällt: B');
     const rows = ui.stopList.querySelectorAll('.stop-item');
-    expect(rows[1].classList.contains('stop-item--cancelled')).toBe(true);
-    expect(rows[2].classList.contains('stop-item--additional')).toBe(true);
-    expect(rows[1].querySelector('.stop-status--cancelled').textContent).toBe('Halt entfällt');
-    expect(rows[2].querySelector('.stop-status--additional').textContent).toBe('Zusatzhalt');
+    expect(rows).toHaveLength(2);
+    expect(rows[1].classList.contains('stop-item--changed')).toBe(true);
+    expect(rows[1].classList.contains('stop-item--cancelled')).toBe(false);
+    expect(rows[1].classList.contains('stop-item--additional')).toBe(false);
+    expect(rows[1].querySelector('.stop-status--changed').textContent).toBe('Halt geändert');
+    expect(state._currentStopL).toHaveLength(2);
+    expect(state._currentStopL[1].isChanged).toBe(true);
+  });
+
+  it('keeps genuine additional and cancelled rows when unpaired', () => {
+    const data = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590) },
+          { locX: 1, dTimeS: hhmmss(610), isAdd: true },
+          { locX: 2, dTimeS: hhmmss(620), aCncl: true },
+        ],
+      },
+      common: { locL: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] },
+    };
+    ui.renderJourneyStops(data);
+    const rows = ui.stopList.querySelectorAll('.stop-item');
+    expect(rows).toHaveLength(3);
+    expect(rows[1].classList.contains('stop-item--additional')).toBe(true);
+    expect(rows[1].querySelector('.stop-status--additional').textContent).toBe('Zusatzhalt');
+    expect(rows[2].classList.contains('stop-item--cancelled')).toBe(true);
+    expect(rows[2].querySelector('.stop-status--cancelled').textContent).toBe('Halt entfällt');
+  });
+
+  it('patches delays against the collapsed row list', () => {
+    const common = { locL: [{ name: 'A' }, { name: 'B' }] };
+    const base = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590), dTimeR: hhmmss(590) },
+          { locX: 1, dTimeS: hhmmss(610), dCncl: true, aCncl: true },
+          { locX: 1, dTimeS: hhmmss(611), dTimeR: hhmmss(613), isAdd: true },
+        ],
+      },
+      common,
+    };
+    ui.renderJourneyStops(base);
+    const renderSpy = vi.spyOn(ui, 'renderJourneyStops');
+    const updated = JSON.parse(JSON.stringify(base));
+    updated.journey.stopL[2].dTimeR = hhmmss(617);
+    ui.updateJourneyStopDelays(updated);
+    expect(renderSpy).not.toHaveBeenCalled();
+    expect(ui.stopList.querySelectorAll('.stop-item')).toHaveLength(2);
   });
 
   it('names a truly omitted stop when no added replacement exists', () => {

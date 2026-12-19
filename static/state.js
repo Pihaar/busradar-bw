@@ -508,6 +508,12 @@ export function extractHafasMessages(common, msgL, stopL) {
   return { journeyLevel: journeyLevel, perStopByLocX: perStopByLocX };
 }
 
+function _stopLocName(locL, stop) {
+  if (!stop) return '';
+  var loc = stop.locX != null && stop.locX >= 0 && stop.locX < locL.length ? locL[stop.locX] : null;
+  return loc && loc.name ? String(loc.name).trim() : '';
+}
+
 // Names of stops HAFAS marks as cancelled or added, deduplicated in journey
 // order. HAFAS models a changed stop as a cancelled scheduled stop plus an
 // added replacement, so the same name can appear in both lists.
@@ -519,10 +525,7 @@ export function summarizeStopChanges(common, stopL) {
   var seenCancelled = Object.create(null);
   var seenAdditional = Object.create(null);
   (stopL || []).forEach(function (stop) {
-    if (!stop) return;
-    var loc =
-      stop.locX != null && stop.locX >= 0 && stop.locX < locL.length ? locL[stop.locX] : null;
-    var name = loc && loc.name ? String(loc.name).trim() : '';
+    var name = _stopLocName(locL, stop);
     if (!name) return;
     if ((stop.dCncl || stop.aCncl || stop.isCncl) && !seenCancelled[name]) {
       seenCancelled[name] = true;
@@ -541,6 +544,59 @@ export function summarizeStopChanges(common, stopL) {
     if (additionalSet[name]) replaced.push(name);
   });
   return { cancelled: cancelled, additional: additional, replaced: replaced };
+}
+
+// Collapse HAFAS's cancelled-original + added-replacement stop pair into one
+// changed stop row. Unpaired cancellations and additions keep their own status.
+export function collapseReplacementStops(common, stopL) {
+  var locL = (common && common.locL) || [];
+  var stops = stopL || [];
+  var cancelled = [];
+  var added = [];
+  stops.forEach(function (stop, idx) {
+    var name = _stopLocName(locL, stop);
+    if (!name) return;
+    if (stop.isAdd) {
+      added.push({ idx: idx, name: name });
+    } else if (stop.dCncl || stop.aCncl || stop.isCncl) {
+      cancelled.push({ idx: idx, name: name });
+    }
+  });
+  var usedAdded = Object.create(null);
+  var hide = Object.create(null);
+  var changed = Object.create(null);
+  cancelled.forEach(function (can) {
+    var best = -1;
+    var bestDist = Infinity;
+    added.forEach(function (add) {
+      if (usedAdded[add.idx] || add.name !== can.name) return;
+      var dist = Math.abs(add.idx - can.idx);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = add.idx;
+      }
+    });
+    if (best >= 0) {
+      usedAdded[best] = true;
+      hide[can.idx] = true;
+      changed[best] = true;
+    }
+  });
+  var out = [];
+  stops.forEach(function (stop, idx) {
+    if (hide[idx]) return;
+    if (changed[idx]) {
+      var copy = {};
+      Object.keys(stop).forEach(function (key) {
+        copy[key] = stop[key];
+      });
+      copy.isChanged = true;
+      out.push(copy);
+    } else {
+      out.push(stop);
+    }
+  });
+  return out;
 }
 
 // === SETTINGS ===

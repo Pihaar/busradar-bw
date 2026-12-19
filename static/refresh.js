@@ -9,6 +9,7 @@ import {
   calcDelay,
   derivedServerNowMin,
   debugLog,
+  collapseReplacementStops,
 } from './state.js';
 import { api, trackedFetch } from './api.js';
 import {
@@ -1504,7 +1505,10 @@ function _handleVehiclesPayload(data) {
       if (ja) ja.hidden = false;
       if (state.selectedJourneyData) {
         ui.renderJourneyStops(state.selectedJourneyData);
-        state._currentStopL = (state.selectedJourneyData.journey || {}).stopL || [];
+        state._currentStopL = collapseReplacementStops(
+          state.selectedJourneyData.common,
+          (state.selectedJourneyData.journey || {}).stopL || [],
+        );
       }
       announce(t('journey_started_announce', { line: transVehicle.data.line }));
     }
@@ -1539,7 +1543,7 @@ function _handleVehiclesPayload(data) {
 export function _applyJourneyPayload(jid, journeyData) {
   state.selectedJourneyData = journeyData;
   const journey = journeyData.journey || {};
-  state._currentStopL = journey.stopL || [];
+  state._currentStopL = collapseReplacementStops(journeyData.common, journey.stopL || []);
 
   const jPos = journey.pos || {};
   const jLat = jPos.y ? jPos.y / 1e6 : null;

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extractHafasMessages, summarizeStopChanges } from './utils.js';
+import { extractHafasMessages, summarizeStopChanges, collapseReplacementStops } from './utils.js';
 
 describe('extractHafasMessages', () => {
   function makeCommon(remL, himL) {
@@ -301,6 +301,53 @@ describe('extractHafasMessages', () => {
       additional: [],
       replaced: [],
     });
+  });
+
+  it('collapseReplacementStops merges cancelled+added pairs into changed stops', () => {
+    var common = { locL: [{ name: 'A' }, { name: 'B' }, { name: 'C' }, { name: 'D' }] };
+    var added = { locX: 1, dTimeS: '104800', isAdd: true };
+    var stopL = [
+      { locX: 0, dTimeS: '100000' },
+      { locX: 1, dTimeS: '104400', dCncl: true, aCncl: true },
+      added,
+      { locX: 2, dTimeS: '110000', dCncl: true },
+      { locX: 3, dTimeS: '120000', isAdd: true },
+      null,
+      { locX: 99 },
+    ];
+    var out = collapseReplacementStops(common, stopL);
+    expect(out.map((s) => s && s.locX)).toEqual([0, 1, 2, 3, null, 99]);
+    expect(out[1].isChanged).toBe(true);
+    expect(out[1].isAdd).toBe(true);
+    expect(out[1].dTimeS).toBe('104800');
+    expect(added.isChanged).toBeUndefined();
+    expect(out[2].dCncl).toBe(true);
+    expect(out[3].isChanged).toBeUndefined();
+  });
+
+  it('collapseReplacementStops pairs one added stop once and prefers the nearest add', () => {
+    var common = { locL: [{ name: 'A' }] };
+    var out1 = collapseReplacementStops(common, [
+      { locX: 0, dCncl: true },
+      { locX: 0, dCncl: true },
+      { locX: 0, isAdd: true },
+    ]);
+    // first cancel pairs with the only add; second cancel stays cancelled.
+    expect(out1.map((s) => [s.locX, !!s.isChanged, !!s.dCncl, !!s.isAdd])).toEqual([
+      [0, false, true, false],
+      [0, true, false, true],
+    ]);
+    var out2 = collapseReplacementStops(common, [
+      { locX: 0, dCncl: true },
+      { locX: 0, isAdd: true },
+      { locX: 0, isAdd: true },
+    ]);
+    // nearest add is changed; the other remains a genuine additional stop.
+    expect(out2.map((s) => [s.locX, !!s.isChanged, !!s.isAdd])).toEqual([
+      [0, true, true],
+      [0, false, true],
+    ]);
+    expect(collapseReplacementStops(null, null)).toEqual([]);
   });
 
   it('non-Rundkurs, fLocX <= firstLocX but tLocX < lastLocX → per-stop (right && arm)', () => {
