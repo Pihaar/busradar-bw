@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -95,6 +96,7 @@ class StationSelection(BaseModel):
     # so a misbehaving client gets a visible error instead of inheriting a
     # narrower window than it asked for.
     dur: int = Field(60, ge=60, le=1440)
+    source: str | None = Field(default=None, max_length=64)
 
     @field_validator("dur")
     @classmethod
@@ -103,11 +105,18 @@ class StationSelection(BaseModel):
             raise ValueError("dur must be a multiple of 60")
         return v
 
+    @field_validator("source")
+    @classmethod
+    def _source_charset(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v):
+            raise ValueError("invalid source id")
+        return v
+
     def event_name(self) -> str:
         return "stationboard"
 
-    def cache_key(self) -> tuple[str, str, int]:
-        return (self.lid, self.board_type, self.dur)
+    def cache_key(self) -> tuple[str, str, int, str]:
+        return (self.lid, self.board_type, self.dur, self.source or "")
 
 
 # Discriminated union for the Subscriber.selection field and SelectPayload.

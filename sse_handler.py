@@ -500,6 +500,10 @@ async def _fetch_trains_for_viewport(
             if jid:
                 seen.add(jid)
             train["source"] = source_id
+            for stop in train.get("stops", []):
+                stop["source"] = source_id
+                stop["mode"] = "rail"
+                stop["board_source"] = source_id
             trains.append(train)
         return {"trains": trains}
 
@@ -907,20 +911,58 @@ async def _fetch_sub_vehicles(app: FastAPI, sub: fanout.Subscriber) -> dict[str,
     return await _fetch_vehicles_for_viewport(app, sub.viewport, sub.pos_mode, sub.enabled_sources)
 
 
+def _stationboard_filter(src: dict[str, Any]) -> str:
+    if busradar_config.is_train_source(src):
+        return busradar_config.source_rail_filter(src)
+    return busradar_config.source_bus_filter(src)
+
+
 async def _fetch_stationboard_for_subscriber(
-    app: FastAPI, lid: str, board_type: str = "DEP", dur: int = 60
+    app: FastAPI,
+    lid: str,
+    board_type: str = "DEP",
+    dur: int = 60,
+    source_id: str | None = None,
 ) -> dict[str, Any]:
     """Shared HAFAS stationboard fetch with cache. Singleflight by
-    (lid, board_type, dur) so concurrent subscribers for the same stop and
-    side share whenever they want the same window. With multiple sources the
-    LID coordinates narrow the candidate set; a wrong source may answer OK
-    with an empty board, so a non-empty board wins."""
+    (lid, board_type, dur, source) so concurrent subscribers for the same stop
+    and side share whenever they want the same window. Without `source_id` the
+    LID coordinates narrow the candidate set and a non-empty board wins; with
+    `source_id` the selected provider handles the board directly."""
     import proxy as _proxy
 
-    cache_key = (lid, board_type, dur)
+    cache_key: tuple[Any, ...] = (lid, board_type, dur, source_id or "")
     multi_source = len(busradar_config.hafas_sources()) > 1
+    selected: dict[str, Any] | None = None
+    if source_id is not None:
+        selected = next(
+            (
+                src
+                for src in busradar_config.hafas_sources()
+                if busradar_config.source_key(src) == source_id
+            ),
+            None,
+        )
+        if selected is None:
+            return {"error": "not_configured"}
 
-    if not multi_source:
+    if selected is not None:
+
+        async def fetch_fn() -> dict[str, Any]:
+            return await _proxy._hafas_call_via_app(
+                app,
+                "StationBoard",
+                {
+                    "stbLoc": {"lid": lid},
+                    "type": board_type,
+                    "dur": dur,
+                    "jnyFltrL": [
+                        {"type": "PROD", "mode": "INC", "value": _stationboard_filter(selected)}
+                    ],
+                },
+                source=selected,
+            )
+    elif not multi_source:
 
         async def fetch_fn() -> dict[str, Any]:
             return await _proxy._hafas_call_via_app(
@@ -947,15 +989,7 @@ async def _fetch_stationboard_for_subscriber(
                         "type": board_type,
                         "dur": dur,
                         "jnyFltrL": [
-                            {
-                                "type": "PROD",
-                                "mode": "INC",
-                                "value": (
-                                    busradar_config.source_rail_filter(src)
-                                    if busradar_config.is_train_source(src)
-                                    else busradar_config.source_bus_filter(src)
-                                ),
-                            }
+                            {"type": "PROD", "mode": "INC", "value": _stationboard_filter(src)}
                         ],
                     },
                     source=src,
@@ -1032,17 +1066,22 @@ async def _fetch_for_selection(
             return ("error", {"reason": "upstream", "selection": "journey"})
         return ("journey", {"jid": sel.jid, "journey": result})
     if isinstance(sel, fanout.StationSelection):
-        result = await _fetch_stationboard_for_subscriber(app, sel.lid, sel.board_type, sel.dur)
+        if sel.source is None:
+            result = await _fetch_stationboard_for_subscriber(app, sel.lid, sel.board_type, sel.dur)
+        else:
+            result = await _fetch_stationboard_for_subscriber(
+                app, sel.lid, sel.board_type, sel.dur, sel.source
+            )
         if "error" in result:
             return ("error", {"reason": "upstream", "selection": "stationboard"})
-        return (
-            "stationboard",
-            {
-                "lid": sel.lid,
-                "boardType": sel.board_type,
-                "stationboard": tag_board_result(app, sel.lid, sel.board_type, result),
-            },
-        )
+        payload: dict[str, Any] = {
+            "lid": sel.lid,
+            "boardType": sel.board_type,
+            "stationboard": tag_board_result(app, sel.lid, sel.board_type, result),
+        }
+        if sel.source is not None:
+            payload["source"] = sel.source
+        return ("stationboard", payload)
     return (None, None)
 
 

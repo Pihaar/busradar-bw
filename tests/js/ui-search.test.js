@@ -208,6 +208,80 @@ describe('search.doSearch', () => {
     search.doSearch('stop');
     await settle();
     expect(search._asyncStops.map((r) => r.stop.extId)).toEqual(['B']);
+    expect(
+      window.fetch.mock.calls.some(
+        ([url]) => url.includes('/search') && url.includes('sources=bw'),
+      ),
+    ).toBe(true);
+  });
+
+  it('filters rail stops while trains are disabled and includes them when enabled', async () => {
+    state.trainsEnabled = false;
+    state.allStops = new Map([
+      [
+        'r',
+        {
+          data: {
+            name: 'Rail Local',
+            extId: 'L',
+            lat: 49,
+            lon: 8,
+            source: 'bw',
+            mode: 'rail',
+          },
+        },
+      ],
+    ]);
+    window.fetch = vi.fn((url) => {
+      if (url.includes('/search')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              results: [
+                { extId: 'R', name: 'Rail Stop', lat: 49, lon: 8, source: 'bw', mode: 'rail' },
+                { extId: 'B', name: 'Bus Stop', lat: 49, lon: 8, source: 'bw', mode: 'bus' },
+              ],
+            }),
+        });
+      }
+      return new Promise(() => {});
+    });
+    search.doSearch('stop');
+    await settle();
+    expect(search._localStops).toHaveLength(0);
+    expect(search._asyncStops.map((r) => r.stop.extId)).toEqual(['B']);
+    expect(
+      window.fetch.mock.calls.some(
+        ([url]) => url.includes('/search') && url.includes('modes=bus%2Csev'),
+      ),
+    ).toBe(true);
+
+    state.trainsEnabled = true;
+    window.fetch = vi.fn((url) => {
+      if (url.includes('/search')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              results: [
+                { extId: 'R', name: 'Rail Stop', lat: 49, lon: 8, source: 'bw', mode: 'rail' },
+              ],
+            }),
+        });
+      }
+      return new Promise(() => {});
+    });
+    search.doSearch('rail');
+    await settle();
+    expect(search._localStops.map((r) => r.stop.name)).toEqual(['Rail Local']);
+    expect(search._asyncStops.map((r) => r.stop.extId)).toEqual(['R']);
+    expect(
+      window.fetch.mock.calls.some(
+        ([url]) => url.includes('/search') && url.includes('modes=bus%2Csev%2Crail'),
+      ),
+    ).toBe(true);
+    state.trainsEnabled = false;
   });
 
   it('fires the remote line_search for a short line-like query with no local hit', async () => {

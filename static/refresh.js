@@ -155,7 +155,12 @@ export function _resendActiveSelection() {
     // Always re-subscribe at the fixed 2h realtime window (subscribeBoard),
     // never the 1440 fetch dur — otherwise a reconnect would push a 24h board
     // every tick.
-    api.subscribeBoard(state.selectedStop.lid, bt).catch(function () {});
+    var source = state.selectedStop.board_source || state.selectedStop.source || '';
+    if (source) {
+      api.subscribeBoard(state.selectedStop.lid, bt, source).catch(function () {});
+    } else {
+      api.subscribeBoard(state.selectedStop.lid, bt).catch(function () {});
+    }
   }
 }
 
@@ -301,6 +306,10 @@ export function startStream() {
     });
     if (!data || !data.lid) return;
     if (!state.selectedStop || state.selectedStop.lid !== data.lid) return;
+    if (data.source) {
+      var selectedSource = state.selectedStop.board_source || state.selectedStop.source || '';
+      if (String(data.source) !== String(selectedSource)) return;
+    }
     try {
       ui.applyPushedStationboard(
         state.selectedStop,
@@ -1313,13 +1322,21 @@ function _trainTick() {
   }
 }
 
+function _reloadTrainStops(enabled) {
+  if (typeof stopsLayer.reloadForTrainMode === 'function') {
+    stopsLayer.reloadForTrainMode(enabled);
+  }
+}
+
 function _applyTrainsEnabled(remaining) {
+  var wasEnabled = state.trainsEnabled;
   state.trainsEnabled = true;
   state.trainsUntil = Date.now() + Math.max(0, remaining) * 1000;
   _saveTrainState();
   if (settings._updateGroup) settings._updateGroup('setting-trains', 'on');
   if (_trainTimer) clearInterval(_trainTimer);
   _trainTimer = setInterval(_trainTick, 1000);
+  if (!wasEnabled) _reloadTrainStops(true);
   _trainTick();
 }
 
@@ -1334,6 +1351,7 @@ function _applyTrainsDisabled(expired) {
   }
   trainMarkers.clear();
   state.trains.clear();
+  if (wasEnabled) _reloadTrainStops(false);
   if (settings._updateGroup) settings._updateGroup('setting-trains', 'off');
   var hint = document.getElementById('hint-trains');
   if (hint) {
@@ -1373,6 +1391,9 @@ function _handleTrainsPayload(data) {
   }
   if (data.remaining != null) _applyTrainsEnabled(data.remaining);
   trainMarkers.updateAll(data.trains || []);
+  if (typeof stopsLayer.updateTrainStops === 'function') {
+    stopsLayer.updateTrainStops(data.trains || []);
+  }
 }
 
 // === Vehicle-payload handler ===

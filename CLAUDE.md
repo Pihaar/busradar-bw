@@ -293,8 +293,9 @@ damit auch die Karten-Ecken abgedeckt sind.
 - **RMV:** Bus-Maske `192` (64+128), **Saar:** Bus-Maske `128`; beide liefern nur mit
   `CALC` Positionen (`CALC_REPORT` entspricht dort `CALC`).
 - **Auswahl:** `JourneyDetails` probiert die Quellen bis zum ersten Erfolg;
-  `StationBoard` routet über die `X=`/`Y=`-Koordinaten der LID und nimmt das erste
-  nicht-leere Board.
+  `StationBoard` nutzt die im Request mitgegebene `source` direkt (inkl.
+  Zugquelle mit Rail-Filter 31). Ohne `source` routet der Legacy-Pfad über die
+  `X=`/`Y=`-Koordinaten der LID und nimmt das erste nicht-leere Board.
 - **Stops:** Der Stops-Cache scannt die Primärquelle wie bisher (5-km-Grid) und die
   Zusatzquellen mit einem 10-km-Grid. Deren `LocGeoPos` liefert `gidL: null`, wird also
   ohne `b×`-Pflicht geparst. `/api/stops` und `/api/search` führen `source` mit. Der
@@ -305,6 +306,18 @@ damit auch die Karten-Ecken abgedeckt sind.
   localStorage-Cache, verwirft bei geändertem `builtAt` alle Server-Cache-Halte (Map +
   localStorage) und entfernt zusätzlich bei jeder `/api/stops`-Antwort nicht mehr gelieferte
   Server-Cache-Halte im Abfrage-Radius (`_syncServerCacheVersion`, `_pruneMissingStops`).
+  `stop_hierarchy.py` gruppiert Stops nach DHID/IFOPT (`parent_id`, `platform_id`, `mode`:
+  `bus`, `sev`, `rail`) und hält Quelle, `board_source` sowie `alternates` fest. Gleiche
+  Haltestelle + gleicher Steig + gleicher Modus werden quellenübergreifend zusammengeführt;
+  unterschiedliche Steige/Gleise und Modi bleiben getrennt. Steiglose Quellen-Einträge
+  erzeugen keinen zusätzlichen Marker, sondern werden als `alternates` an den Markern
+  angeboten (Quellenauswahl im Panel, kein Board-Merge). Quellen ohne DHID werden über
+  Nähe/Namen derselben Haltestelle zugeordnet (Primärquelle zuerst, dann kleinere `bbox`),
+  ohne unterschiedliche Plattformen zu verschmelzen. `sources` filtert aktive Provider,
+  `modes` die Modus-Ebene (Client lädt ohne Züge `bus,sev`, mit Zügen `bus,sev,rail`).
+  Die `StationBoard`-Anfrage trägt die Quelle des gewählten Eintrags; SSE-Pushes sind
+  ebenfalls quellengebunden. Der Client hält die Gruppen in einer WeakMap (keine
+  Selbstreferenzen in Cache-Daten); der Stops-Cache-Schlüssel ist `busradar_stops_v4`.
 - **Line-Search:** `/api/line_search` fragt pro Quelle ein `rect` über deren `bbox`
   (`maxJny: 5000`) ab und dedupliziert. DB-Regio-Endpunkte kappen selbst bei 1000
   Fahrzeugen; bei mehr als 1000 aktiven Bussen einer DB-Quelle wäre eine Tile-Abfrage
@@ -342,6 +355,11 @@ Einschalten verlängert sie nicht. Ohne aktive Deadline wird nicht gepollt; ein 
 quantisiertem Viewport/Tick geteilt. Der Client zeigt A2-Marker (32 × 32 px, abgerundetes Quadrat,
 nur Linientext, Delay-Farbe, Bearing-Pfeil hinter dem Text; lange Linienlabels werden kleiner
 gesetzt), einen Countdown und schaltet nach Ablauf automatisch ab. Standard ist aus.
+Beim Aktivieren des Zug-Layers werden zusätzlich Rail-Stops (`mode: "rail"`, inkl. Gleis aus
+der LID-Metadaten `i=A×…`) aus dem Stops-Cache sowie dynamisch aus den `stops` der
+Zugfahrzeuge (`stopL`) eingeblendet; beim Deaktivieren/Ablauf werden Rail-Stops entfernt.
+`sse_handler._fetch_trains_for_viewport` taggt die Fahrzeug-Stops mit Quelle, Modus `rail` und
+`board_source`; der Client gruppiert sie über dieselbe DHID-Hierarchie wie Bus-Stops.
 `trainPosMode: CALC` liefert für Züge berechnete, keine
 rohen GPS-Positionen: db-smartrbl hat für Schienenfahrzeuge keinen Modus mit Report-Positionen
 (Report-Modi liefern dort nur Busse, cls 32). `CALC`, `CALC_ONLY` und `CALC_REPORT` sind für Züge

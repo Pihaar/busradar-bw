@@ -518,6 +518,42 @@ describe('stationboard listener', () => {
     instances[0].fire('stationboard', '{bad');
     expect(uiMock.applyPushedStationboard).not.toHaveBeenCalled();
   });
+
+  it('accepts a pushed board whose source matches the selected stop', () => {
+    state.selectedStop = { lid: 'A=1@L=1@', source: 'bw' };
+    startStream();
+    instances[0].fire(
+      'stationboard',
+      JSON.stringify({ lid: 'A=1@L=1@', source: 'bw', stationboard: { jnyL: [] } }),
+    );
+    expect(uiMock.applyPushedStationboard).toHaveBeenCalled();
+  });
+
+  it('drops a pushed board from a different source', () => {
+    state.selectedStop = { lid: 'A=1@L=1@', source: 'bw' };
+    startStream();
+    instances[0].fire(
+      'stationboard',
+      JSON.stringify({ lid: 'A=1@L=1@', source: 'rmv', stationboard: { jnyL: [] } }),
+    );
+    expect(uiMock.applyPushedStationboard).not.toHaveBeenCalled();
+    state.selectedStop = { lid: 'A=1@L=1@' };
+    instances[0].fire(
+      'stationboard',
+      JSON.stringify({ lid: 'A=1@L=1@', source: 'bw', stationboard: { jnyL: [] } }),
+    );
+    expect(uiMock.applyPushedStationboard).not.toHaveBeenCalled();
+    state.selectedStop = { lid: 'A=1@L=1@', board_source: 'trains' };
+    instances[0].fire(
+      'stationboard',
+      JSON.stringify({ lid: 'A=1@L=1@', source: 'trains', stationboard: { jnyL: [] } }),
+    );
+    expect(uiMock.applyPushedStationboard).toHaveBeenCalledWith(
+      state.selectedStop,
+      { jnyL: [] },
+      'DEP',
+    );
+  });
 });
 
 describe('error listener (server-emitted error events)', () => {
@@ -825,6 +861,20 @@ describe('_resendActiveSelection rejection paths (the .catch handlers)', () => {
     await Promise.resolve();
     await Promise.resolve();
   });
+
+  it('resends the stationboard subscription with its source', async () => {
+    state.map = makeMap();
+    state.selectedStop = { lid: 'A=1@L=8@', source: 'bw' };
+    state._activeStationBoardType = 'ARR';
+    window.fetch = vi.fn(() => Promise.resolve({ status: 200 }));
+    apiMock.subscribeBoard.mockReturnValueOnce(Promise.reject(new Error('net')));
+    startStream();
+    instances[0].readyState = 1;
+    instances[0].fire('subscribe', '{}');
+    expect(apiMock.subscribeBoard).toHaveBeenCalledWith('A=1@L=8@', 'ARR', 'bw');
+    await Promise.resolve();
+    await Promise.resolve();
+  });
 });
 
 describe('_sendCurrentViewport fetch rejection (the trailing .catch)', () => {
@@ -907,6 +957,40 @@ describe('train SSE layer', () => {
     expect(state.trainsEnabled).toBe(true);
     expect(trainMarkersMock.updateAll).toHaveBeenCalledWith([{ jid: 'T1' }]);
     expect(document.getElementById('hint-trains').hidden).toBe(false);
+  });
+
+  it('reloads rail stops on enable transition and clears them on disable', () => {
+    const reload = vi.fn();
+    stopsLayerMock.reloadForTrainMode = reload;
+    try {
+      startStream();
+      instances[0].fire('trains', JSON.stringify({ enabled: true, remaining: 1800, trains: [] }));
+      expect(reload).toHaveBeenCalledWith(true);
+      reload.mockClear();
+      instances[0].fire('trains', JSON.stringify({ enabled: true, remaining: 1700, trains: [] }));
+      expect(reload).not.toHaveBeenCalled();
+      instances[0].fire('trains', JSON.stringify({ enabled: false, trains: [] }));
+      expect(reload).toHaveBeenCalledWith(false);
+    } finally {
+      delete stopsLayerMock.reloadForTrainMode;
+    }
+  });
+
+  it('feeds train payload stops into the stops layer', () => {
+    const updateStops = vi.fn();
+    stopsLayerMock.updateTrainStops = updateStops;
+    try {
+      startStream();
+      instances[0].fire(
+        'trains',
+        JSON.stringify({ enabled: true, remaining: 1800, trains: [{ jid: 'T1' }] }),
+      );
+      expect(updateStops).toHaveBeenCalledWith([{ jid: 'T1' }]);
+      instances[0].fire('trains', JSON.stringify({ enabled: true }));
+      expect(updateStops).toHaveBeenLastCalledWith([]);
+    } finally {
+      delete stopsLayerMock.updateTrainStops;
+    }
   });
 
   it('restores a still-valid train deadline on subscribe', async () => {

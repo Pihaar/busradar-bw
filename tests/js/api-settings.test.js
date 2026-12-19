@@ -30,6 +30,22 @@ describe('api.getStops', () => {
     expect(url).toContain('lat=49.34200');
     expect(url).toContain('lon=8.66000');
     expect(url).toContain('radius=5000');
+    expect(url).not.toContain('sources=');
+  });
+
+  it('passes enabled sources as a comma-separated query parameter', async () => {
+    window.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ stops: [] }) });
+    await api.getStops(49.342, 8.66, 5000, ['bw', 'rmv']);
+    expect(window.fetch.mock.calls[0][0]).toContain('sources=bw%2Crmv');
+    await api.getStops(49.342, 8.66, 5000, []);
+    expect(window.fetch.mock.calls[1][0]).toContain('sources=');
+  });
+
+  it('passes enabled modes as a comma-separated query parameter', async () => {
+    window.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ stops: [] }) });
+    await api.getStops(49.342, 8.66, 5000, null, ['bus', 'sev', 'rail']);
+    expect(window.fetch.mock.calls[0][0]).toContain('modes=bus%2Csev%2Crail');
+    expect(window.fetch.mock.calls[0][0]).not.toContain('sources=');
   });
 
   it('throws on non-ok response', async () => {
@@ -52,6 +68,19 @@ describe('api.searchStops', () => {
     window.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ results: [] }) });
     await api.searchStops('4466857');
     expect(window.fetch.mock.calls[0][0]).toContain('/search?q=4466857');
+    expect(window.fetch.mock.calls[0][0]).not.toContain('sources=');
+  });
+
+  it('appends enabled sources when provided', async () => {
+    window.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ results: [] }) });
+    await api.searchStops('Sandhausen', ['bw', 'rmv']);
+    expect(window.fetch.mock.calls[0][0]).toContain('&sources=bw%2Crmv');
+  });
+
+  it('appends enabled modes when provided', async () => {
+    window.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ results: [] }) });
+    await api.searchStops('Sandhausen', null, ['bus', 'rail']);
+    expect(window.fetch.mock.calls[0][0]).toContain('&modes=bus%2Crail');
   });
 
   it('throws on non-ok response', async () => {
@@ -149,6 +178,13 @@ describe('api.getStationBoard', () => {
     var body = JSON.parse(window.fetch.mock.calls[0][1].body);
     expect(body.type).toBe('DEP');
     expect(body.dur).toBe(60);
+  });
+
+  it('includes the stop source when provided', async () => {
+    window.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    await api.getStationBoard('lid1', 'DEP', 60, 'rmv');
+    var body = JSON.parse(window.fetch.mock.calls[0][1].body);
+    expect(body.source).toBe('rmv');
   });
 
   it('throws on non-ok response', async () => {
@@ -366,6 +402,20 @@ describe('api.selectStream (debounced)', () => {
     await vi.advanceTimersByTimeAsync(260);
     const body = JSON.parse(window.fetch.mock.calls[0][1].body);
     expect(body.selection).toBeNull();
+  });
+
+  it('subscribeBoard includes the selected source in the selection', async () => {
+    window.fetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    api.subscribeBoard('A=1@L=1@', 'DEP', 'rmv');
+    await vi.advanceTimersByTimeAsync(260);
+    const body = JSON.parse(window.fetch.mock.calls[0][1].body);
+    expect(body.selection).toEqual({
+      kind: 'stationboard',
+      lid: 'A=1@L=1@',
+      board_type: 'DEP',
+      dur: 120,
+      source: 'rmv',
+    });
   });
 
   it('defaults board_type to DEP when boardType is falsy', async () => {

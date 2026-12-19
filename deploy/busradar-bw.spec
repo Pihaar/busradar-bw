@@ -59,7 +59,7 @@ esbuild static/style.css --minify --outfile=build/static/style.css
 
 %install
 install -d %{buildroot}/opt/busradar
-install -m 644 proxy.py tick.py fanout.py stops_builder.py audit.py caches.py hafas.py sse_handler.py steig.py busradar_config.py %{buildroot}/opt/busradar/
+install -m 644 proxy.py tick.py fanout.py stops_builder.py audit.py caches.py hafas.py sse_handler.py steig.py busradar_config.py stop_hierarchy.py %{buildroot}/opt/busradar/
 cp -a build/static %{buildroot}/opt/busradar/
 # Config template (placeholders only). Ops copies it to
 # /etc/busradar/busradar.env (0640 root:busradar) and fills in the real CARTO
@@ -99,6 +99,7 @@ install -D -m 644 deploy/busradar-tmpfiles.conf %{buildroot}%{_tmpfilesdir}/busr
 /opt/busradar/sse_handler.py
 /opt/busradar/steig.py
 /opt/busradar/busradar_config.py
+/opt/busradar/stop_hierarchy.py
 /opt/busradar/static
 /opt/busradar/VERSION
 /opt/busradar/busradar.env.example

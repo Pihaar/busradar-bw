@@ -1,4 +1,18 @@
 -------------------------------------------------------------------
+Sat Dec 19 09:31:33 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- Stops: group cross-source stops by DHID/IFOPT hierarchy instead of
+  distance/name deduplication. Bus, rail and SEV platforms stay separate;
+  platform-less source records remain reachable as selectable source
+  alternatives without merging departure boards. Station board requests
+  and SSE pushes are source-aware, and /api/stops and /api/search accept
+  source and mode filters.
+- Train tracking: show rail stops and platforms while the train layer is
+  active, including platforms parsed from LID metadata and live train
+  stop sequences; hide rail stops again when train tracking is off.
+- Client stop cache updated to busradar_stops_v4.
+
+-------------------------------------------------------------------
 Fri Dec 18 23:12:55 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - Multi-source HAFAS support: route bus queries by source coverage

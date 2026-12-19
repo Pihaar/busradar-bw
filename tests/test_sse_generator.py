@@ -812,6 +812,23 @@ class TestFetchForSelection:
         )
         assert name == "stationboard"
         assert payload["boardType"] == "DEP"
+        assert "source" not in payload
+
+    @pytest.mark.asyncio
+    async def test_stationboard_with_source(self, monkeypatch):
+        seen = {}
+
+        async def fake(app, lid, board_type, dur, source_id=None):
+            seen["source"] = source_id
+            return {"jnyL": []}
+
+        monkeypatch.setattr(sse_handler, "_fetch_stationboard_for_subscriber", fake)
+        name, payload = await sse_handler._fetch_for_selection(
+            None, fanout.StationSelection(lid="A=1@L=1@", source="rmv")
+        )
+        assert name == "stationboard"
+        assert seen["source"] == "rmv"
+        assert payload["source"] == "rmv"
 
     @pytest.mark.asyncio
     async def test_stationboard_error(self, monkeypatch):
@@ -1265,7 +1282,7 @@ class TestTrainFetch:
             calls.append((method, source["id"], req))
             return {
                 "jnyL": [
-                    {"jid": "T1", "line": "RE1", "lat": 49.0, "lon": 8.0},
+                    {"jid": "T1", "line": "RE1", "lat": 49.0, "lon": 8.0, "stops": [{}]},
                     {"jid": "T1", "line": "RE1", "lat": 49.1, "lon": 8.1},
                     {"jid": "T2", "line": "RB2", "lat": 49.2, "lon": 8.2},
                     {"line": "RE3", "lat": 49.3, "lon": 8.3},
@@ -1277,6 +1294,12 @@ class TestTrainFetch:
         out = await sse_handler._fetch_trains_for_viewport(None, (49.0, 8.0, 49.5, 9.0))
         assert [t.get("jid") for t in out["trains"]] == ["T1", "T2", None]
         assert all(t["source"] == "trains" for t in out["trains"])
+        stop = out["trains"][0]["stops"][0]
+        assert stop == {
+            "source": "trains",
+            "mode": "rail",
+            "board_source": "trains",
+        }
         assert calls[0][0] == "JourneyGeoPos"
         assert calls[0][1] == "trains"
         # Cache: a second call within the TTL must not hit HAFAS again.
@@ -1735,6 +1758,38 @@ class TestMultiSourceSelection:
         out = await sse_handler._fetch_stationboard_for_subscriber(None, "A=1@L=3@")
         assert out == {"error": "down-rmv"}
         assert calls == ["bw", "rmv"]
+
+    @pytest.mark.asyncio
+    async def test_stationboard_explicit_source_routes_only_there(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        calls = []
+
+        async def fake(app, method, req, source=None):
+            calls.append((source["id"], req["jnyFltrL"][0]["value"]))
+            return {"jnyL": [{"x": source["id"]}]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        lid = "A=1@O=Frankfurt@X=8627883@Y=50113469@L=3000129@"
+        out = await sse_handler._fetch_stationboard_for_subscriber(None, lid, source_id="bw")
+        assert out == {"jnyL": [{"x": "bw"}]}
+        assert calls == [("bw", "32")]
+
+    @pytest.mark.asyncio
+    async def test_stationboard_explicit_unknown_source_errors(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        out = await sse_handler._fetch_stationboard_for_subscriber(
+            None, "A=1@L=1@", source_id="missing"
+        )
+        assert out == {"error": "not_configured"}
+
+    def test_stationboard_filter_train_vs_bus(self):
+        assert sse_handler._stationboard_filter({"id": "bw", "products": {"bus": 32}}) == "32"
+        assert (
+            sse_handler._stationboard_filter(
+                {"id": "trains", "role": "trains", "products": {"rail": 31}}
+            )
+            == "31"
+        )
 
 
 # === _fetch_vehicles_for_viewport defensive fut/inflight arcs ===

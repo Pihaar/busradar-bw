@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import shutil
@@ -38,6 +39,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 import busradar_config
 import fanout
 import steig
+import stop_hierarchy
 
 # Re-export submodule symbols so tests can keep using `from proxy import X`.
 from audit import (  # noqa: F401
@@ -480,7 +482,14 @@ def _flatten_vehicles(res: dict[str, Any]) -> list[dict[str, Any]]:
         for s in stop_l:
             loc_idx = s.get("locX", -1)
             loc = loc_l[loc_idx] if 0 <= loc_idx < len(loc_l) else {}
-            platform = extract_platform(loc.get("gidL", []))
+            gids = list(loc.get("gidL") or [])
+            if not gids:
+                gids = stop_hierarchy.gids_from_lid(str(loc.get("lid") or ""))
+            platform = extract_platform(gids)
+            parent_id, platform_id, parsed_platform = stop_hierarchy.parse_dhid(gids)
+            if not platform:
+                platform = parsed_platform
+            mode = stop_hierarchy.classify_mode(gids, "", frozenset())
             next_stops.append(
                 {
                     "name": loc.get("name", "?"),
@@ -489,6 +498,9 @@ def _flatten_vehicles(res: dict[str, Any]) -> list[dict[str, Any]]:
                     "lon": loc.get("crd", {}).get("x", 0) / 1_000_000,
                     "extId": loc.get("extId", ""),
                     "platform": platform,
+                    "parent_id": parent_id,
+                    "platform_id": platform_id,
+                    "mode": mode,
                     "dTimeS": s.get("dTimeS"),
                     "dTimeR": s.get("dTimeR"),
                     "aTimeS": s.get("aTimeS"),
@@ -515,15 +527,63 @@ def _flatten_vehicles(res: dict[str, Any]) -> list[dict[str, Any]]:
     return vehicles
 
 
+def _parse_stop_sources(raw: str | None) -> set[str] | None:
+    if raw is None:
+        return None
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _source_bbox_area(src: dict[str, Any]) -> float:
+    bbox = busradar_config.source_bbox(src)
+    if bbox is None:
+        return float("inf")
+    return (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+
+
+def _stop_source_priority() -> dict[str, int]:
+    primary = busradar_config.primary_source()
+    primary_key = busradar_config.source_key(primary) if primary is not None else ""
+    others = sorted(
+        (s for s in busradar_config.bus_sources() if busradar_config.source_key(s) != primary_key),
+        key=_source_bbox_area,
+    )
+    keys = [busradar_config.source_key(s) for s in others]
+    if primary_key:
+        keys.insert(0, primary_key)
+    return {key: i for i, key in enumerate(keys)}
+
+
+def _train_source_ids() -> frozenset[str]:
+    return frozenset(
+        busradar_config.source_key(src)
+        for src in busradar_config.hafas_sources()
+        if busradar_config.is_train_source(src)
+    )
+
+
+def _group_stops(
+    stops: list[dict[str, Any]],
+    allowed_sources: set[str] | None,
+    allowed_modes: set[str] | None,
+) -> list[dict[str, Any]]:
+    return stop_hierarchy.group_stops(
+        stops,
+        allowed_sources=allowed_sources,
+        allowed_modes=allowed_modes,
+        priority=_stop_source_priority(),
+        train_source_ids=_train_source_ids(),
+    )
+
+
 @app.get("/api/stops")
 async def get_stops(
     request: Request,
     lat: float = Query(default=49.2944, ge=47.0, le=55.0),
     lon: float = Query(default=8.6434, ge=5.0, le=16.0),
     radius: int = Query(default=5000, ge=100, le=20000),
+    sources: str | None = Query(default=None, max_length=500),
+    modes: str | None = Query(default=None, max_length=100),
 ) -> dict[str, Any]:
-    import math
-
     stops_data = request.app.state.stops_data
     all_stops = stops_data.get("stops", [])
 
@@ -534,6 +594,7 @@ async def get_stops(
         dist = math.sqrt(dlat * dlat + dlon * dlon)
         if dist <= radius:
             filtered.append(s)
+    filtered = _group_stops(filtered, _parse_stop_sources(sources), _parse_stop_sources(modes))
 
     return {
         "stops": filtered,
@@ -548,13 +609,16 @@ async def search_stops(
     q: str = Query(min_length=2, max_length=100),
     lat: float = Query(default=None),
     lon: float = Query(default=None),
+    sources: str | None = Query(default=None, max_length=500),
+    modes: str | None = Query(default=None, max_length=100),
 ) -> dict[str, Any]:
-    import math
-
     query_lower = q.lower()
     query_words = query_lower.split()
     stops_data = getattr(request.app.state, "stops_data", None) or {}
     all_stops = stops_data.get("stops", [])
+    allowed_sources = _parse_stop_sources(sources)
+    allowed_modes = _parse_stop_sources(modes)
+    train_ids = _train_source_ids()
 
     # Stop-ID search: a pure-digit query (>=2 ASCII digits) is treated as an
     # extId lookup — exact matches first, then prefix matches, with NO coordinate
@@ -566,11 +630,18 @@ async def search_stops(
         exact = []
         prefix = []
         for s in all_stops:
-            ext = str(s.get("extId", ""))
-            if ext == q_stripped:
-                exact.append(s)
-            elif ext.startswith(q_stripped):
-                prefix.append(s)
+            ext_id = str(s.get("extId", ""))
+            if ext_id != q_stripped and not ext_id.startswith(q_stripped):
+                continue
+            if not stop_hierarchy.source_allowed(s, allowed_sources):
+                continue
+            entry = stop_hierarchy.enrich_stop(s, train_ids)
+            if not stop_hierarchy.mode_allowed(entry, allowed_modes):
+                continue
+            if ext_id == q_stripped:
+                exact.append(entry)
+            else:
+                prefix.append(entry)
         id_results = exact + prefix
         if id_results:
             return {"results": id_results[:50], "count": min(len(id_results), 50)}
@@ -578,13 +649,20 @@ async def search_stops(
     results = []
     seen_coords = set()
     for s in all_stops:
-        name_lower = s["name"].lower()
-        if all(w in name_lower for w in query_words):
-            coord_key = f"{s['name']}|{s['lat']}|{s['lon']}"
-            if coord_key in seen_coords:
-                continue
-            seen_coords.add(coord_key)
-            results.append(s)
+        if not stop_hierarchy.source_allowed(s, allowed_sources):
+            continue
+        name_lower = str(s.get("name") or "").lower()
+        if not all(w in name_lower for w in query_words):
+            continue
+        entry = stop_hierarchy.enrich_stop(s, train_ids)
+        if not stop_hierarchy.mode_allowed(entry, allowed_modes):
+            continue
+        coord_key = f"{entry.get('name')}|{entry['lat']}|{entry['lon']}|{entry.get('mode')}"
+        if coord_key in seen_coords:
+            continue
+        seen_coords.add(coord_key)
+        results.append(entry)
+    results = _group_stops(results, allowed_sources, allowed_modes)
 
     if lat is not None and lon is not None:
         results.sort(
@@ -640,6 +718,7 @@ class StationBoardRequest(BaseModel):
     # multiples of 60) so the two interfaces can't pollute their shared
     # _stationboard_cache with keys the other side will never reuse.
     dur: int = Field(default=60, ge=60, le=1440)
+    source: str | None = Field(default=None, max_length=64)
     # extra="ignore" is Pydantic's default: a stale client still sending the
     # removed auto_expand/min_results/ext_id fields is accepted, the extras
     # ignored — no 422 during a rolling deploy.
@@ -670,7 +749,9 @@ async def get_stationboard(
             headers={"Retry-After": "1"},
         )
 
-    res = await _fetch_stationboard_for_subscriber(request.app, body.lid, body.type.value, body.dur)
+    res = await _fetch_stationboard_for_subscriber(
+        request.app, body.lid, body.type.value, body.dur, body.source
+    )
 
     if "error" in res:
         return JSONResponse(status_code=502, content={"error": "upstream"})

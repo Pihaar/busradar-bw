@@ -124,6 +124,10 @@
 
   de.platform_prefix = 'Steig';
   en.platform_prefix = 'Platform';
+  de.track_prefix = 'Gleis';
+  en.track_prefix = 'Platform';
+  de.source_trains = 'Züge';
+  en.source_trains = 'Trains';
 
   de.loading = 'Lade…';
   en.loading = 'Loading…';

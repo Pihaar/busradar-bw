@@ -27,6 +27,8 @@ python3 -m uvicorn proxy:app --host 0.0.0.0 --port 8000
 - Tick-aware Cache (synchronisiert auf HAFAS-Update-Tick, vermeidet stale data)
 - Richtungspfeile auf Bus-Markern
 - Haltestellensuche (deutschlandweit je nach konfigurierten Quellen; reine Ziffern-Eingabe = direkte Stop-ID/extId-Suche)
+- Haltestellen-Hierarchie nach DHID/IFOPT: Bussteig, Gleis und SEV getrennt, quellenübergreifende Duplikate zusammengeführt, Quellenauswahl pro Haltestelle
+- Zugtracking mit eigenen Rail-Stops/Gleisen, die beim Aktivieren des Zug-Layers eingeblendet werden
 - Liniensuche über die konfigurierten Quellen (findet Busse auch außerhalb des Viewports)
 - Abfahrts-/Ankünftetafel pro Haltestelle mit Bussteig-Zuordnung
 - Steig-genaue Abfahrten an Multi-Steig-"Drehscheibe"-Stops (pro Abfahrt aus den
@@ -73,6 +75,7 @@ busradar-bw/
 ├── sse_handler.py           # SSE-Stream, Fanout-Push, Board-/Journey-Tagging (größtes Backend-Modul)
 ├── hafas.py                 # HAFAS-Request-Layer (mgate.exe-Envelopes, extract_platform, lid-Validierung)
 ├── steig.py                 # Steig-/Drehscheibe-Config (config-as-code) + per-Abfahrt-Auflösung (#222)
+├── stop_hierarchy.py        # DHID/IFOPT-Hierarchie (Haltestelle → Steig/Gleis → Modus) + Quellen-Gruppierung
 ├── fanout.py                # Subscriber-Registry + Tick-Fanout (Condition + selection_seq)
 ├── tick.py                  # Tick-Tracker (HAFAS-Update-Detection)
 ├── stops_builder.py         # Stops-Cache-Builder (konfigurierte Quellen)
@@ -115,9 +118,9 @@ werden sie via esbuild zu einer minifizierten `init.js` gebündelt und nur diese
 | `/api/stream/viewport` | POST | Sichtbaren Bbox an Subscriber binden (HttpOnly-Cookie-bound) |
 | `/api/stream/select` | POST | Aktuelle Auswahl an Subscriber binden (journey/stationboard/none) |
 | `/api/journey` | POST | Fahrtdetails + Polyline (Click-Time, parallel zum SSE-Push) |
-| `/api/stationboard` | POST | Abfahrten/Ankünfte (Click-Time, ARR über tab-switch) |
-| `/api/stops` | GET | Haltestellen im Radius (aus Cache) |
-| `/api/search` | GET | Haltestellensuche im lokalen Stops-Cache (Name-Match; reine Ziffern-Query = Stop-ID/extId-Lookup) (q, lat, lon) |
+| `/api/stationboard` | POST | Abfahrten/Ankünfte (Click-Time, ARR über tab-switch; optional `source`) |
+| `/api/stops` | GET | Haltestellen im Radius (DHID-gruppiert, mit `alternates`, `mode`; optional `sources`, `modes`) |
+| `/api/search` | GET | Haltestellensuche im lokalen Stops-Cache (Name-Match; reine Ziffern-Query = Stop-ID/extId-Lookup) (q, lat, lon, optional `sources`, `modes`) |
 | `/api/line_search` | GET | Liniensuche über die konfigurierten Quellen (q) |
 | `/api/health` | GET | Server-Status, Tick-Calibrator, Steig-Auflösungsstatistik, `stops_rebuilding` |
 

@@ -91,6 +91,34 @@ class TestFlattenVehiclesResidualBranches:
         assert v[0]["stops"][0]["platform"] == "Gleis 3"
         assert v[0]["delay"] == 3
 
+    def test_platform_parsed_from_lid_metadata_when_gidL_absent(self):
+        res = {
+            "common": {
+                "prodL": [{"name": "RE1", "nameS": "RE1"}],
+                "locL": [
+                    {
+                        "name": "Heidelberg Hauptbahnhof",
+                        "lid": "A=1@O=HD@L=4981565@i=A×de:08221:1160:4:5,b×DB_800015605@",
+                        "crd": {"x": 8674716, "y": 49403824},
+                        "extId": "4981565",
+                    }
+                ],
+            },
+            "jnyL": [
+                {
+                    "jid": "j",
+                    "prodX": 0,
+                    "pos": {"x": 8661000, "y": 49341000},
+                    "stopL": [{"locX": 0}],
+                }
+            ],
+        }
+        stop = proxy._flatten_vehicles(res)[0]["stops"][0]
+        assert stop["platform"] == "5"
+        assert stop["parent_id"] == "de:08221:1160"
+        assert stop["platform_id"] == "4:5"
+        assert stop["mode"] == "rail"
+
     def test_platform_gid_too_short_no_platform(self):
         # A× gid with < 5 colon-parts → platform not set (452 guard False).
         res = {

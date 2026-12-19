@@ -1565,7 +1565,33 @@ html, body {
 
 /* === MARKER THEME CLASSES (override SVG presentation attributes) === */
 .stop-marker { stroke: rgb(0 245 212 / 40%); fill: #1a2340; }
+.stop-marker--rail { stroke: rgb(147 197 253 / 75%); fill: #172554; }
+.stop-marker--sev { stroke: rgb(251 191 36 / 75%); fill: #3b2404; }
 .stop-marker-selected { stroke: #00f5d4; fill: #1a2340; }
+
+.stop-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 12px 8px;
+}
+.stop-sources[hidden] { display: none; }
+
+.stop-source-btn {
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.stop-source-btn--active {
+  border-color: var(--border-focus);
+  color: var(--text-primary);
+  font-weight: 600;
+}
 .route-stop-dot { stroke: #00f5d4; fill: #0c101e; }
 .route-passed { stroke: #4a5568; }
 .route-remain { stroke: #00f5d4; }
@@ -1593,6 +1619,8 @@ html, body {
 }
 [data-theme="light"] .leaflet-tile-pane { filter: none; }
 [data-theme="light"] .stop-marker { stroke: rgb(5 150 136 / 50%); fill: #e8eaf0; }
+[data-theme="light"] .stop-marker--rail { stroke: rgb(37 99 235 / 65%); fill: #eff6ff; }
+[data-theme="light"] .stop-marker--sev { stroke: rgb(180 83 9 / 65%); fill: #fffbeb; }
 [data-theme="light"] .stop-marker-selected { stroke: #059688; fill: #e8eaf0; }
 [data-theme="light"] .route-stop-dot { stroke: #059688; fill: #fff; }
 [data-theme="light"] .route-passed { stroke: #94a3b8; }

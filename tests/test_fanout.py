@@ -672,7 +672,10 @@ class TestSelectionModels:
 
         s = StationSelection(lid="L1", board_type="ARR", dur=120)
         assert s.event_name() == "stationboard"
-        assert s.cache_key() == ("L1", "ARR", 120)
+        assert s.cache_key() == ("L1", "ARR", 120, "")
+        assert StationSelection(lid="L1", source="bw").cache_key() == ("L1", "DEP", 60, "bw")
+        with pytest.raises(ValueError, match="invalid source id"):
+            StationSelection(lid="L1", source="bad source!")
 
     def test_station_selection_default_dep_dur_60(self):
         from fanout import StationSelection

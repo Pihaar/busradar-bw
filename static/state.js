@@ -324,6 +324,79 @@ export function parseZoom(val) {
   return Number.isInteger(n) && n >= 1 && n <= 19 ? n : null;
 }
 
+var STOP_DEDUP_NEAR_M = 15;
+var STOP_DEDUP_NAME_M = 75;
+var STOP_NAME_IGNORE = new Set(['steig', 'bus', 'bf']);
+
+function stopDistanceM(a, b) {
+  var lat1 = Number(a.lat);
+  var lon1 = Number(a.lon);
+  var lat2 = Number(b.lat);
+  var lon2 = Number(b.lon);
+  if (!isFinite(lat1 + lon1 + lat2 + lon2)) return Infinity;
+  var midLat = ((lat1 + lat2) / 2) * (Math.PI / 180);
+  var dlat = (lat2 - lat1) * 111000;
+  var dlon = (lon2 - lon1) * 111000 * Math.cos(midLat);
+  return Math.sqrt(dlat * dlat + dlon * dlon);
+}
+
+function stopNameTokens(name) {
+  var normalized = String(name || '')
+    .toLowerCase()
+    .replace(/ß/g, 'ss');
+  normalized = normalized.replace(/\([^)]*\)/g, ' ');
+  normalized = normalized.replace(/[^0-9a-zäöü]+/g, ' ');
+  var tokens = new Set();
+  normalized.split(/\s+/).forEach(function (tok) {
+    if (tok === 'hauptbahnhof' || tok === 'hbf') tok = 'bahnhof';
+    if (tok.length > 1 && !STOP_NAME_IGNORE.has(tok)) tokens.add(tok);
+  });
+  return tokens;
+}
+
+function isSubset(setA, setB) {
+  var subset = true;
+  setA.forEach(function (tok) {
+    if (!setB.has(tok)) subset = false;
+  });
+  return subset;
+}
+
+function stopNamesMatch(nameA, nameB) {
+  var ta = stopNameTokens(nameA);
+  var tb = stopNameTokens(nameB);
+  if (ta.size === 0 || tb.size === 0) return false;
+  if (isSubset(ta, tb) || isSubset(tb, ta)) return true;
+  var shared = 0;
+  ta.forEach(function (tok) {
+    if (tb.has(tok)) shared++;
+  });
+  return shared * 4 >= (ta.size + tb.size - shared) * 3;
+}
+
+// Same physical platform from two providers. Same-source stops stay separate;
+// DHID parent/platform/mode decides when both sides expose hierarchy metadata.
+// Sources without DHID (RMV/Saar) fall back to proximity + name within one mode.
+export function stopsAreDuplicates(a, b) {
+  if (String(a.source || '') === String(b.source || '')) return false;
+  var modeA = a.mode || 'bus';
+  var modeB = b.mode || 'bus';
+  if (modeA !== modeB) return false;
+  var parentA = a.parent_id || '';
+  var parentB = b.parent_id || '';
+  if (parentA && parentB) {
+    if (parentA !== parentB) return false;
+    var platformA = a.platform_id || '';
+    var platformB = b.platform_id || '';
+    if (platformA && platformB) return platformA === platformB;
+    return true;
+  }
+  var distance = stopDistanceM(a, b);
+  if (distance <= STOP_DEDUP_NEAR_M) return true;
+  if (distance > STOP_DEDUP_NAME_M) return false;
+  return stopNamesMatch(a.name, b.name);
+}
+
 // === HAFAS MESSAGES ===
 // HAFAS reuses two-letter codes for vehicle/fleet annotations, but the
 // mapping isn't stable — what was `ae` last year is `ad` this year, and

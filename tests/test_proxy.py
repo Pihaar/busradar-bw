@@ -847,3 +847,283 @@ class TestSearchEndpoint:
         resp = await client.get("/api/search?q=Xyznonexistent")
         assert resp.status_code == 200
         assert resp.json()["count"] == 0
+
+
+class TestStopHierarchyWiring:
+    def test_parse_sources_and_priority_order(self, monkeypatch):
+        import json
+
+        import busradar_config
+        from proxy import _parse_stop_sources, _source_bbox_area, _stop_source_priority
+
+        assert _parse_stop_sources(None) is None
+        assert _parse_stop_sources("bw, rmv, ,") == {"bw", "rmv"}
+        assert _parse_stop_sources("") == set()
+        assert _source_bbox_area({"bbox": [49.0, 6.0, 50.0, 7.5]}) == 1.5
+        assert _source_bbox_area({}) == float("inf")
+        monkeypatch.setenv(
+            "BUSRADAR_HAFAS_SOURCES",
+            json.dumps(
+                [
+                    {
+                        "id": "rmv",
+                        "endpoint": "https://r.example/m",
+                        "aid": "R",
+                        "bbox": [47, 5, 55, 16],
+                    },
+                    {
+                        "id": "saar",
+                        "endpoint": "https://s.example/m",
+                        "aid": "S",
+                        "bbox": [49, 6, 50, 7.5],
+                    },
+                    {
+                        "id": "bw",
+                        "endpoint": "https://b.example/m",
+                        "aid": "B",
+                        "bbox": [47.5, 7.5, 49.8, 10.5],
+                    },
+                    {
+                        "id": "nrw",
+                        "endpoint": "https://n.example/m",
+                        "aid": "N",
+                        "bbox": [50.3, 5.8, 52.6, 9.5],
+                    },
+                    {"id": "nobbox", "endpoint": "https://o.example/m", "aid": "O"},
+                ]
+            ),
+        )
+        busradar_config.reset()
+        try:
+            assert _stop_source_priority() == {
+                "bw": 0,
+                "saar": 1,
+                "nrw": 2,
+                "rmv": 3,
+                "nobbox": 4,
+            }
+        finally:
+            busradar_config.reset()
+
+    def test_priority_empty_without_sources(self, monkeypatch):
+        import busradar_config
+        from proxy import _stop_source_priority
+
+        monkeypatch.setenv("BUSRADAR_HAFAS_SOURCES", "[]")
+        busradar_config.reset()
+        try:
+            assert _stop_source_priority() == {}
+        finally:
+            busradar_config.reset()
+
+
+class TestStopDedupEndpoints:
+    STOPS = [
+        {
+            "lid": "rmv-wald",
+            "extId": "9303489",
+            "name": "Sandhausen, Waldstraße",
+            "lat": 49.341008,
+            "lon": 8.648459,
+            "source": "rmv",
+        },
+        {
+            "lid": "bw-wald",
+            "extId": "4407854",
+            "name": "Sandhausen Waldstraße",
+            "lat": 49.341035,
+            "lon": 8.64836,
+            "source": "bw",
+        },
+        {
+            "lid": "bw-dreh",
+            "extId": "4466864",
+            "name": "Walldorf(Baden) Drehscheibe/Steig A",
+            "lat": 49.3029,
+            "lon": 8.6429,
+            "source": "bw",
+            "platform": "A",
+        },
+        {
+            "lid": "rmv-dreh",
+            "extId": "9304025",
+            "name": "Walldorf, Drehscheibe",
+            "lat": 49.30296,
+            "lon": 8.6429,
+            "source": "rmv",
+        },
+        {
+            "lid": "bw-renn1",
+            "extId": "4407122",
+            "name": "Walldorf(Baden) Rennbahnstraße",
+            "lat": 49.30641,
+            "lon": 8.64213,
+            "source": "bw",
+        },
+        {
+            "lid": "bw-renn2",
+            "extId": "4427122",
+            "name": "Walldorf(Baden) Rennbahnstraße",
+            "lat": 49.30632,
+            "lon": 8.64211,
+            "source": "bw",
+        },
+        {
+            "lid": "rmv-renn",
+            "extId": "9304037",
+            "name": "Walldorf, Rennbahnstraße",
+            "lat": 49.30637,
+            "lon": 8.64204,
+            "source": "rmv",
+        },
+        {
+            "lid": "rmv-shared",
+            "extId": "9001",
+            "name": "Grenzort, Markt",
+            "lat": 49.3502,
+            "lon": 8.70,
+            "source": "rmv",
+        },
+        {
+            "lid": "saar-shared",
+            "extId": "5001",
+            "name": "Grenzort Markt",
+            "lat": 49.35,
+            "lon": 8.70,
+            "source": "saar",
+        },
+        {
+            "lid": "legacy",
+            "extId": "777",
+            "name": "Alt-Halt",
+            "lat": 49.36,
+            "lon": 8.71,
+        },
+        {
+            "lid": "A=1@O=Heidelberg Hauptbahnhof@L=990001@i=A×de:08221:1160:4:5,b×DB_800015605@",
+            "extId": "990001",
+            "name": "Heidelberg Hauptbahnhof",
+            "lat": 49.345,
+            "lon": 8.665,
+            "source": "bw",
+            "platform": "5",
+        },
+    ]
+
+    @pytest.fixture(autouse=True)
+    def inject(self, monkeypatch):
+        import json
+
+        import busradar_config
+
+        monkeypatch.setenv(
+            "BUSRADAR_HAFAS_SOURCES",
+            json.dumps(
+                [
+                    {
+                        "id": "rmv",
+                        "endpoint": "https://r.example/m",
+                        "aid": "R",
+                        "bbox": [47, 5, 55, 16],
+                    },
+                    {
+                        "id": "saar",
+                        "endpoint": "https://s.example/m",
+                        "aid": "S",
+                        "bbox": [49, 6, 50, 7.5],
+                    },
+                    {
+                        "id": "bw",
+                        "endpoint": "https://b.example/m",
+                        "aid": "B",
+                        "bbox": [47.5, 7.5, 49.8, 10.5],
+                    },
+                ]
+            ),
+        )
+        busradar_config.reset()
+        app.state.stops_data = {"stops": self.STOPS, "built_at": "2026-12-19T00:00:00"}
+        yield
+        app.state.stops_data = {"stops": []}
+        busradar_config.reset()
+
+    @pytest.mark.asyncio
+    async def test_stops_dedup_across_sources_but_keep_same_source(self, client):
+        resp = await client.get("/api/stops?lat=49.34&lon=8.66&radius=10000")
+        assert resp.status_code == 200
+        stops = resp.json()["stops"]
+        by_lid = {s["lid"]: s for s in stops}
+        ids = set(by_lid)
+        assert ids == {
+            "bw-wald",
+            "bw-dreh",
+            "bw-renn1",
+            "bw-renn2",
+            "saar-shared",
+            "legacy",
+            "A=1@O=Heidelberg Hauptbahnhof@L=990001@i=A×de:08221:1160:4:5,b×DB_800015605@",
+        }
+        assert "rmv-wald" not in ids
+        assert "rmv-dreh" not in ids
+        assert "rmv-renn" not in ids
+        assert "rmv-shared" not in ids
+        assert [a["lid"] for a in by_lid["bw-wald"]["alternates"]] == ["rmv-wald"]
+        assert [a["lid"] for a in by_lid["bw-dreh"]["alternates"]] == ["rmv-dreh"]
+        assert [a["lid"] for a in by_lid["bw-renn1"]["alternates"]] == ["rmv-renn"]
+        assert [a["lid"] for a in by_lid["saar-shared"]["alternates"]] == ["rmv-shared"]
+        rail = by_lid[
+            "A=1@O=Heidelberg Hauptbahnhof@L=990001@i=A×de:08221:1160:4:5,b×DB_800015605@"
+        ]
+        assert rail["mode"] == "rail"
+        assert rail["parent_id"] == "de:08221:1160"
+        assert rail["platform_id"] == "4:5"
+        assert rail["board_source"] == "bw"
+
+    @pytest.mark.asyncio
+    async def test_stops_and_search_modes_filter(self, client):
+        bus = await client.get("/api/stops?lat=49.34&lon=8.66&radius=10000&modes=bus")
+        assert (
+            "A=1@O=Heidelberg Hauptbahnhof@L=990001@i=A×de:08221:1160:4:5,b×DB_800015605@"
+            not in {s["lid"] for s in bus.json()["stops"]}
+        )
+        rail = await client.get("/api/stops?lat=49.34&lon=8.66&radius=10000&modes=rail")
+        assert [s["lid"] for s in rail.json()["stops"]] == [
+            "A=1@O=Heidelberg Hauptbahnhof@L=990001@i=A×de:08221:1160:4:5,b×DB_800015605@"
+        ]
+        none_bus = await client.get("/api/search?q=Heidelberg&modes=bus")
+        assert none_bus.json()["count"] == 0
+        only_rail = await client.get("/api/search?q=Heidelberg&modes=rail")
+        assert only_rail.json()["count"] == 1
+        id_bus = await client.get("/api/search?q=990001&modes=bus")
+        assert id_bus.json()["count"] == 0
+        id_rail = await client.get("/api/search?q=990001&modes=rail")
+        assert id_rail.json()["results"][0]["extId"] == "990001"
+
+    @pytest.mark.asyncio
+    async def test_stops_sources_filter_falls_back_to_alias(self, client):
+        resp = await client.get("/api/stops?lat=49.34&lon=8.66&radius=10000&sources=rmv")
+        assert resp.status_code == 200
+        ids = {s["lid"] for s in resp.json()["stops"]}
+        assert ids == {"rmv-wald", "rmv-dreh", "rmv-renn", "rmv-shared", "legacy"}
+        empty = await client.get("/api/stops?lat=49.34&lon=8.66&radius=10000&sources=")
+        assert {s["lid"] for s in empty.json()["stops"]} == {"legacy"}
+
+    @pytest.mark.asyncio
+    async def test_search_dedups_and_honours_sources(self, client):
+        resp = await client.get("/api/search?q=Waldstraße")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["count"] == 1
+        assert data["results"][0]["lid"] == "bw-wald"
+        rmv_only = await client.get("/api/search?q=Waldstraße&sources=rmv")
+        assert rmv_only.json()["results"][0]["lid"] == "rmv-wald"
+        renn = await client.get("/api/search?q=Rennbahnstraße")
+        assert [r["lid"] for r in renn.json()["results"]] == ["bw-renn1", "bw-renn2"]
+
+    @pytest.mark.asyncio
+    async def test_search_id_path_honours_sources(self, client):
+        resp = await client.get("/api/search?q=9303489&sources=bw")
+        assert resp.status_code == 200
+        assert resp.json()["count"] == 0
+        resp_rmv = await client.get("/api/search?q=9303489&sources=rmv")
+        assert resp_rmv.json()["results"][0]["lid"] == "rmv-wald"

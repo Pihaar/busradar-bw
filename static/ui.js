@@ -22,10 +22,43 @@ import { markers, stopsLayer } from './map.js';
 import { announce } from './status.js';
 
 function providerAllows(source) {
-  if (!source) return true;
+  if (!source || source === 'trains') return true;
   var enabled = settings._enabledSourceIds();
   return enabled === null || enabled.indexOf(source) >= 0;
 }
+
+function stopModeAllows(stop) {
+  if (!stop || stop.mode !== 'rail') return true;
+  return !!state.trainsEnabled;
+}
+
+function stopPlatformSuffix(stop) {
+  if (!stop || !stop.platform) return '';
+  var prefix = stop.mode === 'rail' ? t('track_prefix') : t('platform_prefix');
+  return ' (' + prefix + ' ' + stop.platform + ')';
+}
+
+function boardSourceForStop(stop) {
+  return stop.board_source || stop.source || '';
+}
+
+function subscribeStopBoard(stop, boardType) {
+  var source = boardSourceForStop(stop);
+  if (source) return api.subscribeBoard(stop.lid, boardType, source);
+  return api.subscribeBoard(stop.lid, boardType);
+}
+
+function sourceLabel(source) {
+  if (!source) return '';
+  var providers = settings.providers;
+  for (var i = 0; i < providers.length; i++) {
+    if (providers[i].id === source) return providers[i].label || source;
+  }
+  if (source === 'trains') return t('source_trains');
+  return String(source).toUpperCase();
+}
+
+var _stopSourceGroups = new WeakMap();
 
 // === STATIONBOARD RECONCILE + PAGINATION (pure helpers) ===
 // The full-day board is fetched once and paginated client-side; the 2h SSE push
@@ -783,8 +816,50 @@ export var ui = {
     }
   },
 
+  _hideStopSources: function () {
+    var el = document.getElementById('stop-sources');
+    if (!el) return;
+    el.hidden = true;
+    el.replaceChildren();
+  },
+
+  _renderStopSources: function (loc) {
+    var el = document.getElementById('stop-sources');
+    if (!el) return;
+    var group = (loc && _stopSourceGroups.get(loc)) || [];
+    if (!group.length && loc && loc.alternates && loc.alternates.length) {
+      group = [loc].concat(loc.alternates);
+    }
+    if (group.length < 2) {
+      el.hidden = true;
+      el.replaceChildren();
+      return;
+    }
+    _stopSourceGroups.set(loc, group);
+    el.replaceChildren();
+    var self = this;
+    var activeSource = String(loc.source || '');
+    group.forEach(function (entry) {
+      var entrySource = String(entry.source || '');
+      var active = entry.lid === loc.lid && entrySource === activeSource;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'stop-source-btn' + (active ? ' stop-source-btn--active' : '');
+      btn.textContent = sourceLabel(entry.source) + stopPlatformSuffix(entry);
+      btn.title = entry.name || '';
+      btn.addEventListener('click', function () {
+        if (active) return;
+        _stopSourceGroups.set(entry, group);
+        self.showStationBoard(entry, true);
+      });
+      el.appendChild(btn);
+    });
+    el.hidden = false;
+  },
+
   closePanel: function () {
     this.setPanelState('hidden');
+    this._hideStopSources();
     clearTimeout(state._stopProgressTimer);
     state._stopProgressTimer = null;
     state.selectedJid = null;
@@ -837,6 +912,7 @@ export var ui = {
     if (state._cancelMapClick) state._cancelMapClick();
     state._navigating = true;
     ui._disableFollow();
+    ui._hideStopSources();
     state._notStartedJid = null;
     state._notStartedSince = 0;
     state._notStartedLastPoll = 0;
@@ -1743,7 +1819,8 @@ export var ui = {
     }, 600);
 
     var displayName = loc.name || t('stop_fallback', { idx: '' });
-    if (loc.platform) displayName += ' (' + t('platform_prefix') + ' ' + loc.platform + ')';
+    displayName += stopPlatformSuffix(loc);
+    this._renderStopSources(loc);
 
     this.detailLine.textContent = '';
     this.detailDir.textContent = displayName;
@@ -1807,17 +1884,26 @@ export var ui = {
   _loadBoard: function (type, loc, stopExtId, isInitial) {
     var isArr = type === 'ARR';
     var capturedLid = loc.lid;
+    var capturedSource = boardSourceForStop(loc);
     if (isArr) {
       state._stationArrFetching = true;
     } else {
       state._stationDepFetching = true;
     }
-    return api
-      .getStationBoard(loc.lid, type, 1440)
+    var boardRequest = capturedSource
+      ? api.getStationBoard(loc.lid, type, 1440, capturedSource)
+      : api.getStationBoard(loc.lid, type, 1440);
+    return boardRequest
       .then(function (data) {
         // Null-safe guard: discard a late result if the panel closed or the
-        // selected stop changed (mirrors the existing capturedLid pattern).
-        if (!state.selectedStop || state.selectedStop.lid !== capturedLid) return;
+        // selected stop/source changed (mirrors the capturedLid pattern).
+        if (
+          !state.selectedStop ||
+          state.selectedStop.lid !== capturedLid ||
+          boardSourceForStop(state.selectedStop) !== capturedSource
+        ) {
+          return;
+        }
         annotatePlatforms(data);
         if (isArr) {
           state._stationArrData = data;
@@ -1851,14 +1937,20 @@ export var ui = {
         ui._renderBoard(type, loc, stopExtId);
         // Subscribe the SSE realtime window ONLY for the active board.
         if (state._activeStationBoardType === type) {
-          api.subscribeBoard(loc.lid, type).catch(function () {});
+          subscribeStopBoard(loc, type).catch(function () {});
         }
         if (isInitial && !isArr) {
           announce(t('departures_loaded', { name: loc.name || t('stop_fallback', { idx: '' }) }));
         }
       })
       .catch(function (err) {
-        if (!state.selectedStop || state.selectedStop.lid !== capturedLid) return;
+        if (
+          !state.selectedStop ||
+          state.selectedStop.lid !== capturedLid ||
+          boardSourceForStop(state.selectedStop) !== capturedSource
+        ) {
+          return;
+        }
         if (err && err.name === 'AbortError') return;
         // Backoff so the 1s TTL ticker can't hammer a failing HAFAS every second
         // (also gates the initial-fetch retry so a cold failure isn't permanent).
@@ -1867,7 +1959,7 @@ export var ui = {
         else state._stationDepRetryAt = retryAt;
         // Subscribe anyway so the server's cached per-tick push can recover the board.
         if (state._activeStationBoardType === type) {
-          api.subscribeBoard(loc.lid, type).catch(function () {});
+          subscribeStopBoard(loc, type).catch(function () {});
         }
         // Keep an already-shown list on a transient error; only show the empty
         // state when nothing was displayed yet.
@@ -2384,7 +2476,7 @@ export var ui = {
       var newBoardType = tab === 'arrivals' ? 'ARR' : 'DEP';
       if (state._activeStationBoardType !== newBoardType) {
         state._activeStationBoardType = newBoardType;
-        api.subscribeBoard(state.selectedStop.lid, newBoardType).catch(function () {});
+        subscribeStopBoard(state.selectedStop, newBoardType).catch(function () {});
       }
       // Lazy ARR: fetch the full board the first time the arrivals tab is opened.
       if (newBoardType === 'ARR' && !state._stationArrData && !state._stationArrFetching) {
@@ -2873,6 +2965,7 @@ export var search = {
     state.allStops.forEach(function (entry) {
       var s = entry.data;
       if (!providerAllows(s.source)) return;
+      if (!stopModeAllows(s)) return;
       if (matchesQuery(s.name)) {
         localStops.push({ type: 'stop', stop: s, score: matchScore(s.name) });
       }
@@ -2936,6 +3029,11 @@ export var search = {
         .catch(function () {});
     }
 
+    var enabledSources = settings._enabledSourceIds();
+    var sourcesQuery =
+      enabledSources === null ? '' : '&sources=' + encodeURIComponent(enabledSources.join(','));
+    var modesQuery =
+      '&modes=' + encodeURIComponent(state.trainsEnabled ? 'bus,sev,rail' : 'bus,sev');
     trackedFetch(
       CONFIG.apiBase +
         '/search?q=' +
@@ -2943,7 +3041,9 @@ export var search = {
         '&lat=' +
         center.lat.toFixed(5) +
         '&lon=' +
-        center.lng.toFixed(5),
+        center.lng.toFixed(5) +
+        sourcesQuery +
+        modesQuery,
     )
       .then(function (r) {
         return r.ok ? r.json() : null;
@@ -2961,6 +3061,7 @@ export var search = {
         self._asyncStops = (data.results || [])
           .filter(function (s) {
             if (!providerAllows(s.source)) return false;
+            if (!stopModeAllows(s)) return false;
             if (seen.has(s.extId)) return false;
             var coordKey = s.name + '|' + s.lat + '|' + s.lon;
             if (seenCoords.has(coordKey)) return false;
@@ -3085,8 +3186,7 @@ export var search = {
         info2.className = 'search-result-info';
         var name2 = document.createElement('div');
         name2.className = 'search-result-name';
-        name2.textContent =
-          s.name + (s.platform ? ' (' + t('platform_prefix') + ' ' + s.platform + ')' : '');
+        name2.textContent = s.name + stopPlatformSuffix(s);
         info2.appendChild(name2);
 
         if (s._disambig) {

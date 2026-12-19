@@ -123,7 +123,7 @@ function _selectStreamFlush() {
     });
 }
 
-function _selectStreamImpl(type, id, boardType, dur) {
+function _selectStreamImpl(type, id, boardType, dur, source) {
   var selection;
   if (type === 'journey') {
     selection = { kind: 'journey', jid: id };
@@ -142,6 +142,7 @@ function _selectStreamImpl(type, id, boardType, dur) {
     // rewrite to 60 (which would shrink the rendered list and confuse
     // the user instead of confusing the developer).
     selection = { kind: 'stationboard', lid: id, board_type: boardType || 'DEP', dur: d };
+    if (source != null) selection.source = source;
   } else {
     selection = null;
   }
@@ -174,12 +175,14 @@ export var api = {
   _stationDepAbort: null,
   _stationArrAbort: null,
 
-  getStops: function (lat, lon, radius) {
+  getStops: function (lat, lon, radius, sources, modes) {
     var params = new URLSearchParams({
       lat: lat.toFixed(5),
       lon: lon.toFixed(5),
       radius: String(radius),
     });
+    if (sources != null) params.set('sources', sources.join(','));
+    if (modes != null) params.set('modes', modes.join(','));
     return trackedFetch(CONFIG.apiBase + '/stops?' + params.toString()).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
@@ -188,8 +191,11 @@ export var api = {
 
   // Resolve a stop from the server-wide stops cache (not just the viewport
   // cache). Used by shared #stop= links, which carry no coordinates.
-  searchStops: function (q) {
-    return trackedFetch(CONFIG.apiBase + '/search?q=' + encodeURIComponent(q)).then(function (r) {
+  searchStops: function (q, sources, modes) {
+    var url = CONFIG.apiBase + '/search?q=' + encodeURIComponent(q);
+    if (sources != null) url += '&sources=' + encodeURIComponent(sources.join(','));
+    if (modes != null) url += '&modes=' + encodeURIComponent(modes.join(','));
+    return trackedFetch(url).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     });
@@ -213,21 +219,23 @@ export var api = {
     });
   },
 
-  getStationBoard: function (lid, type, dur) {
+  getStationBoard: function (lid, type, dur, source) {
     var abortKey = type === 'ARR' ? '_stationArrAbort' : '_stationDepAbort';
     if (api[abortKey]) api[abortKey].abort();
     api[abortKey] = new AbortController();
+    var body = {
+      lid: lid,
+      type: type || 'DEP',
+      dur: dur || 60,
+    };
+    if (source != null) body.source = source;
     return trackedFetch(CONFIG.apiBase + '/stationboard', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // One plain full-window fetch (the client paginates the result and keeps
       // it fresh via the 2h SSE reconcile). The old server-side auto-expand
       // cascade (auto_expand/min_results/ext_id) is gone.
-      body: JSON.stringify({
-        lid: lid,
-        type: type || 'DEP',
-        dur: dur || 60,
-      }),
+      body: JSON.stringify(body),
       signal: api[abortKey].signal,
     }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -303,8 +311,8 @@ export var api = {
   // the fixed 2h window — never the 1440 fetch dur. Routing every subscribe
   // (open, tab switch, SSE-reconnect resend) through this one helper is what
   // guarantees a reconnect can't accidentally re-subscribe at 1440.
-  subscribeBoard: function (lid, boardType) {
-    return _selectStreamImpl('stationboard', lid, boardType, SSE_BOARD_DUR);
+  subscribeBoard: function (lid, boardType, source) {
+    return _selectStreamImpl('stationboard', lid, boardType, SSE_BOARD_DUR, source);
   },
 };
 

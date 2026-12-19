@@ -55,10 +55,10 @@ vi.mock('../../static/api.js', () => ({
 vi.mock('../../static/ui.js', () => ({ ui: { showStationBoard: vi.fn() } }));
 
 const { stopsLayer, providerAllows } = await import('../../static/map.js');
-const { state, settings } = await import('../../static/state.js');
+const { state, settings, stopsAreDuplicates } = await import('../../static/state.js');
 const { ui } = await import('../../static/ui.js');
 
-const CACHE_KEY = 'busradar_stops_v2';
+const CACHE_KEY = 'busradar_stops_v4';
 
 function makeMapMock(zoom) {
   const handlers = {};
@@ -82,6 +82,7 @@ beforeEach(() => {
   state.stopLayer = null;
   settings.current = { lang: 'de', disabledProviders: [] };
   settings.providers = [];
+  state.trainsEnabled = false;
   localStorage.clear();
   getStops.mockReset();
   ui.showStationBoard.mockClear();
@@ -91,6 +92,8 @@ beforeEach(() => {
   stopsLayer._lastKey = undefined;
   stopsLayer._lastFetch = undefined;
   stopsLayer._cacheBuiltAt = null;
+  stopsLayer._dedupGrid = new Map();
+  stopsLayer._dedupCells = new Map();
 });
 
 afterEach(() => {
@@ -154,6 +157,369 @@ describe('stopsLayer.addStopMarker', () => {
     expect(state._userInteractionSeq).toBe(1);
     expect(ui.showStationBoard).toHaveBeenCalledWith(stop);
   });
+
+  it('keeps same-source directional stops but drops a cross-source duplicate', () => {
+    stopsLayer.addStopMarker({
+      lid: '4407122',
+      name: 'Walldorf(Baden) Rennbahnstraße',
+      lat: 49.30641,
+      lon: 8.64213,
+      source: 'bw',
+    });
+    stopsLayer.addStopMarker({
+      lid: '4427122',
+      name: 'Walldorf(Baden) Rennbahnstraße',
+      lat: 49.30632,
+      lon: 8.64211,
+      source: 'bw',
+    });
+    stopsLayer.addStopMarker({
+      lid: '9304037',
+      name: 'Walldorf, Rennbahnstraße',
+      lat: 49.30637,
+      lon: 8.64204,
+      source: 'rmv',
+    });
+    expect(L.circleMarker).toHaveBeenCalledTimes(2);
+    expect(state.allStops.has('4407122')).toBe(true);
+    expect(state.allStops.has('4427122')).toBe(true);
+    expect(state.allStops.has('9304037')).toBe(false);
+  });
+
+  it('lets an authoritative server stop replace a non-server duplicate', () => {
+    stopsLayer.addStopMarker({
+      lid: 'rmv-veh',
+      name: 'Sandhausen, Waldstraße',
+      lat: 49.341008,
+      lon: 8.648459,
+      source: 'rmv',
+    });
+    const oldEntry = state.allStops.get('rmv-veh');
+    stopsLayer.addStopMarker(
+      {
+        lid: 'bw-server',
+        name: 'Sandhausen Waldstraße',
+        lat: 49.341035,
+        lon: 8.64836,
+        source: 'bw',
+      },
+      true,
+    );
+    expect(oldEntry.marker.remove).toHaveBeenCalledOnce();
+    expect(state.allStops.has('rmv-veh')).toBe(false);
+    expect(state.allStops.has('bw-server')).toBe(true);
+  });
+
+  it('keeps an existing server-cache duplicate until pruning removes it', () => {
+    stopsLayer.addStopMarker(
+      {
+        lid: 'old-rmv',
+        name: 'Sandhausen, Waldstraße',
+        lat: 49.341008,
+        lon: 8.648459,
+        source: 'rmv',
+      },
+      true,
+    );
+    stopsLayer.addStopMarker(
+      {
+        lid: 'bw-server',
+        name: 'Sandhausen Waldstraße',
+        lat: 49.341035,
+        lon: 8.64836,
+        source: 'bw',
+      },
+      true,
+    );
+    expect(state.allStops.has('old-rmv')).toBe(true);
+    expect(state.allStops.has('bw-server')).toBe(true);
+  });
+
+  it('tolerates a stale dedup-grid entry whose stop is gone', () => {
+    stopsLayer.addStopMarker({
+      lid: 'gone',
+      name: 'Sandhausen, Waldstraße',
+      lat: 49.341008,
+      lon: 8.648459,
+      source: 'rmv',
+    });
+    state.allStops.delete('gone');
+    const added = stopsLayer.addStopMarker({
+      lid: 'bw-new',
+      name: 'Sandhausen Waldstraße',
+      lat: 49.341035,
+      lon: 8.64836,
+      source: 'bw',
+    });
+    expect(added).toBe(true);
+    expect(state.allStops.has('bw-new')).toBe(true);
+  });
+
+  it('upgrades an existing vehicle stop to server-cache on loadAll', async () => {
+    stopsLayer.addStopMarker({
+      lid: 'same-lid',
+      name: 'Halt',
+      lat: 49.34,
+      lon: 8.66,
+      source: 'bw',
+    });
+    expect(state.allStops.get('same-lid')._serverCache).toBe(false);
+    getStops.mockResolvedValue({
+      stops: [{ lid: 'same-lid', name: 'Halt', lat: 49.34, lon: 8.66, source: 'bw' }],
+    });
+    stopsLayer.loadAll(49.34, 8.66, 5000);
+    await vi.waitFor(() => expect(state.allStops.get('same-lid')._serverCache).toBe(true));
+  });
+
+  it('renders rail stops with Gleis label and rail class only when trains are enabled', () => {
+    const rail = {
+      lid: 'rail1',
+      name: 'Heidelberg Hauptbahnhof',
+      lat: 49.34,
+      lon: 8.66,
+      mode: 'rail',
+      platform: '5',
+      source: 'bw',
+    };
+    state.trainsEnabled = false;
+    expect(stopsLayer.addStopMarker(rail)).toBe(false);
+    expect(L.circleMarker).not.toHaveBeenCalled();
+    state.trainsEnabled = true;
+    expect(stopsLayer.addStopMarker(rail)).toBe(true);
+    const m = L.circleMarker.mock.results[0].value;
+    expect(L.circleMarker.mock.calls[0][1].className).toContain('stop-marker--rail');
+    expect(m.bindTooltip.mock.calls[0][0].textContent).toBe('Heidelberg Hauptbahnhof (Gleis 5)');
+  });
+
+  it('renders SEV stops with sev marker class', () => {
+    stopsLayer.addStopMarker({
+      lid: 'sev1',
+      name: 'Bahnhof',
+      lat: 49.34,
+      lon: 8.66,
+      mode: 'sev',
+      platform: '1',
+      source: 'bw',
+    });
+    expect(L.circleMarker.mock.calls[0][1].className).toContain('stop-marker--sev');
+  });
+
+  it('attaches a non-server duplicate as an alternate instead of a marker', () => {
+    stopsLayer.addStopMarker({
+      lid: 'bw1',
+      name: 'Sandhausen Waldstraße',
+      lat: 49.341035,
+      lon: 8.64836,
+      source: 'bw',
+    });
+    const rmv = {
+      lid: 'rmv1',
+      name: 'Sandhausen, Waldstraße',
+      lat: 49.341008,
+      lon: 8.648459,
+      source: 'rmv',
+      alternates: ['x'],
+      _internal: true,
+    };
+    expect(stopsLayer.addStopMarker(rmv)).toBe(false);
+    expect(stopsLayer.addStopMarker(rmv)).toBe(false);
+    expect(
+      stopsLayer.addStopMarker({
+        lid: 'unsourced',
+        name: 'Sandhausen, Waldstraße',
+        lat: 49.341008,
+        lon: 8.648459,
+      }),
+    ).toBe(false);
+    expect(L.circleMarker).toHaveBeenCalledTimes(1);
+    const alts = state.allStops.get('bw1').data.alternates;
+    expect(alts).toHaveLength(2);
+    expect(alts[0].lid).toBe('rmv1');
+    expect(alts[1].source).toBeUndefined();
+    expect('alternates' in alts[0]).toBe(false);
+    expect('_internal' in alts[0]).toBe(false);
+  });
+
+  it('does not duplicate an alternate whose source already serves the board', () => {
+    state.trainsEnabled = true;
+    stopsLayer.addStopMarker({
+      lid: 'rail-cache',
+      name: 'Heidelberg Hauptbahnhof',
+      lat: 49.4038,
+      lon: 8.6747,
+      source: 'bw',
+      mode: 'rail',
+      parent_id: 'de:08221:1160',
+      platform_id: '4:5',
+      board_source: 'trains',
+    });
+    const dynamic = {
+      lid: 'rail-live',
+      name: 'Heidelberg Hauptbahnhof',
+      lat: 49.4038,
+      lon: 8.6747,
+      source: 'trains',
+      mode: 'rail',
+      parent_id: 'de:08221:1160',
+      platform_id: '4:5',
+      board_source: 'trains',
+    };
+    expect(stopsLayer.addStopMarker(dynamic)).toBe(false);
+    expect(state.allStops.get('rail-cache').data.alternates).toBeUndefined();
+  });
+
+  it('_addAlternate guards invalid input and existing entries', () => {
+    stopsLayer._addAlternate(null, { lid: 'a' });
+    stopsLayer._addAlternate({}, null);
+    stopsLayer._addAlternate({}, { name: 'no-lid' });
+    const target = { alternates: [{ lid: 'dup', source: 'rmv' }] };
+    stopsLayer._addAlternate(target, { lid: 'dup', source: 'rmv' });
+    expect(target.alternates).toHaveLength(1);
+    const target2 = { alternates: [{ lid: 'other' }, { lid: 'new' }] };
+    stopsLayer._addAlternate(target2, { lid: 'new' });
+    expect(target2.alternates).toHaveLength(2);
+    const target3 = { alternates: [{ lid: 'new' }] };
+    stopsLayer._addAlternate(target3, { lid: 'new', source: 'rmv' });
+    expect(target3.alternates).toHaveLength(2);
+  });
+});
+
+describe('stopsAreDuplicates', () => {
+  const base = { source: 'bw', name: 'Sandhausen Waldstraße', lat: 49.341035, lon: 8.64836 };
+
+  it('never treats same-source or untagged stops as duplicates', () => {
+    expect(stopsAreDuplicates(base, { ...base, source: 'bw' })).toBe(false);
+    expect(stopsAreDuplicates({ lat: 49, lon: 8 }, { lat: 49, lon: 8 })).toBe(false);
+  });
+
+  it('dedupes different sources within 15 m and far apart never', () => {
+    expect(
+      stopsAreDuplicates(base, {
+        source: 'rmv',
+        name: 'Sandhausen, Waldstraße',
+        lat: 49.341008,
+        lon: 8.648459,
+      }),
+    ).toBe(true);
+    expect(
+      stopsAreDuplicates(base, {
+        source: 'rmv',
+        name: 'Andere Straße',
+        lat: 49.35,
+        lon: 8.66,
+      }),
+    ).toBe(false);
+  });
+
+  it('matches names between 15 m and 75 m', () => {
+    expect(
+      stopsAreDuplicates(base, {
+        source: 'rmv',
+        name: 'Sandhausen, Waldstraße',
+        lat: 49.3412,
+        lon: 8.64836,
+      }),
+    ).toBe(true);
+    expect(
+      stopsAreDuplicates(base, {
+        source: 'rmv',
+        name: 'Sandhausen, Hauptstraße',
+        lat: 49.3412,
+        lon: 8.64836,
+      }),
+    ).toBe(false);
+  });
+
+  it('normalizes platform tokens, suffixes, subsets and long-name similarity', () => {
+    const near = (a, b) =>
+      stopsAreDuplicates(
+        { source: 'bw', name: a, lat: 49.34, lon: 8.64 },
+        { source: 'rmv', name: b, lat: 49.3402, lon: 8.64 },
+      );
+    expect(near('Steig A Rathaus', 'Rathaus')).toBe(true);
+    expect(near('Sandhausen', 'Sandhausen Waldstraße')).toBe(true);
+    expect(near('Sandhausen Waldstraße', 'Sandhausen')).toBe(true);
+    expect(
+      near('eins zwei drei vier fünf sechs sieben', 'eins zwei drei vier fünf sechs acht'),
+    ).toBe(true);
+    expect(near('Rathaus Sandhausen', 'Rathaus Heidelberg')).toBe(false);
+    expect(near('', 'Rathaus')).toBe(false);
+    expect(near('Rathaus', '')).toBe(false);
+    expect(near('Bus Bahnhof', 'Bahnhof')).toBe(true);
+    expect(near('Heidelberg Hauptbahnhof', 'Heidelberg Bahnhof')).toBe(true);
+    expect(near('Heidelberg Hbf', 'Heidelberg Bahnhof')).toBe(true);
+    expect(near('Bf', '')).toBe(false);
+  });
+
+  it('treats missing or invalid coordinates as not duplicates', () => {
+    expect(stopsAreDuplicates(base, { source: 'rmv', name: base.name, lon: 8.64836 })).toBe(false);
+    expect(stopsAreDuplicates({ source: 'rmv', name: base.name, lat: 49 }, base)).toBe(false);
+  });
+
+  it('uses DHID parent, platform and mode before falling back to geometry', () => {
+    const a = {
+      source: 'bw',
+      mode: 'rail',
+      parent_id: 'de:08221:1160',
+      platform_id: '4:5',
+      name: 'Heidelberg Hauptbahnhof',
+      lat: 49.4038,
+      lon: 8.6747,
+    };
+    expect(stopsAreDuplicates({ ...a, platform_id: '' }, { ...a, source: 'trains' })).toBe(true);
+    expect(
+      stopsAreDuplicates(a, {
+        source: 'trains',
+        mode: 'rail',
+        parent_id: 'de:08221:1160',
+        platform_id: '4:5',
+        name: 'Other name',
+        lat: 49.9,
+        lon: 8.9,
+      }),
+    ).toBe(true);
+    expect(
+      stopsAreDuplicates(a, {
+        source: 'trains',
+        mode: 'rail',
+        parent_id: 'de:08221:1160',
+        platform_id: '4:6',
+        name: 'Heidelberg Hauptbahnhof',
+        lat: 49.4038,
+        lon: 8.6747,
+      }),
+    ).toBe(false);
+    expect(
+      stopsAreDuplicates(a, {
+        source: 'trains',
+        mode: 'rail',
+        parent_id: 'de:08221:9999',
+        platform_id: '4:5',
+        name: 'Heidelberg Hauptbahnhof',
+        lat: 49.4038,
+        lon: 8.6747,
+      }),
+    ).toBe(false);
+    expect(
+      stopsAreDuplicates(a, {
+        source: 'rmv',
+        mode: 'rail',
+        parent_id: 'de:08221:1160',
+        name: 'Heidelberg Hauptbahnhof',
+        lat: 49.9,
+        lon: 8.9,
+      }),
+    ).toBe(true);
+    expect(
+      stopsAreDuplicates(a, {
+        source: 'rmv',
+        mode: 'bus',
+        name: 'Heidelberg Hauptbahnhof',
+        lat: 49.4038,
+        lon: 8.6747,
+      }),
+    ).toBe(false);
+  });
 });
 
 describe('provider filter', () => {
@@ -212,6 +578,36 @@ describe('provider filter', () => {
     expect(L.circleMarker).toHaveBeenCalledOnce();
     expect(state.allStops.has('r1')).toBe(false);
     expect(state.allStops.has('b1')).toBe(true);
+  });
+
+  it('update drops a harvested stop that duplicates another source', () => {
+    state.stopLayer = makeLayerMock();
+    stopsLayer.addStopMarker({
+      lid: 'bw1',
+      name: 'Sandhausen Waldstraße',
+      lat: 49.341035,
+      lon: 8.64836,
+      source: 'bw',
+    });
+    const saveSpy = vi.spyOn(stopsLayer, 'saveToCache');
+    stopsLayer.update([
+      {
+        source: 'rmv',
+        stops: [
+          {
+            lid: 'rmv1',
+            name: 'Sandhausen, Waldstraße',
+            lat: 49.341008,
+            lon: 8.648459,
+            source: 'rmv',
+          },
+        ],
+      },
+    ]);
+    expect(L.circleMarker).toHaveBeenCalledOnce();
+    expect(state.allStops.has('rmv1')).toBe(false);
+    expect(saveSpy).not.toHaveBeenCalled();
+    saveSpy.mockRestore();
   });
 
   it('reloadForProviders clears and reloads stops for the current zoom', () => {
@@ -563,7 +959,31 @@ describe('stopsLayer.loadAll', () => {
   it('defaults the radius to 5000 when none is given', async () => {
     getStops.mockResolvedValue({ stops: [] });
     stopsLayer.loadAll(49.34, 8.66);
-    await vi.waitFor(() => expect(getStops).toHaveBeenCalledWith(49.34, 8.66, 5000));
+    await vi.waitFor(() =>
+      expect(getStops).toHaveBeenCalledWith(49.34, 8.66, 5000, null, ['bus', 'sev']),
+    );
+  });
+
+  it('passes enabled provider ids to getStops when providers are loaded', async () => {
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    getStops.mockResolvedValue({ stops: [] });
+    stopsLayer.loadAll(49.34, 8.66, 5000);
+    await vi.waitFor(() =>
+      expect(getStops).toHaveBeenCalledWith(49.34, 8.66, 5000, ['bw'], ['bus', 'sev']),
+    );
+  });
+
+  it('requests rail modes when trains are enabled', async () => {
+    state.trainsEnabled = true;
+    getStops.mockResolvedValue({ stops: [] });
+    stopsLayer.loadAll(49.34, 8.66, 5000);
+    await vi.waitFor(() =>
+      expect(getStops).toHaveBeenCalledWith(49.34, 8.66, 5000, null, ['bus', 'sev', 'rail']),
+    );
   });
 
   it('handles a payload with no stops array (defaults to empty, no throw)', async () => {
@@ -651,5 +1071,108 @@ describe('stopsLayer.update', () => {
       },
     ]);
     expect(L.circleMarker).not.toHaveBeenCalled();
+  });
+});
+
+describe('stopsLayer.updateTrainStops', () => {
+  const trains = [
+    {
+      source: 'trains',
+      stops: [{ lid: 't1', name: 'Bahnhof', lat: 49.34, lon: 8.66, platform: '5' }],
+    },
+  ];
+
+  it('ignores train stops while trains are disabled', () => {
+    state.trainsEnabled = false;
+    stopsLayer.updateTrainStops(trains);
+    expect(L.circleMarker).not.toHaveBeenCalled();
+  });
+
+  it('adds train stops as rail markers with source defaults', () => {
+    state.trainsEnabled = true;
+    state.stopLayer = makeLayerMock();
+    stopsLayer.updateTrainStops(trains);
+    expect(L.circleMarker).toHaveBeenCalledTimes(1);
+    const data = state.allStops.get('t1').data;
+    expect(data.source).toBe('trains');
+    expect(data.mode).toBe('rail');
+  });
+
+  it('skips invalid stops, disabled sources and missing stops arrays', () => {
+    state.trainsEnabled = true;
+    state.stopLayer = makeLayerMock();
+    settings.providers = [
+      { id: 'bw', label: 'BW' },
+      { id: 'rmv', label: 'RMV' },
+    ];
+    settings.current.disabledProviders = ['rmv'];
+    stopsLayer.updateTrainStops([
+      { source: 'trains' },
+      {
+        source: 'bw',
+        stops: [
+          { lid: '', lat: 49, lon: 8 },
+          { lid: 'z', lat: 0, lon: 8 },
+          { lid: 'z2', lat: 49, lon: 0 },
+          { lid: 'r1', name: 'R', lat: 49, lon: 8, source: 'rmv' },
+          {
+            lid: 'r2',
+            name: 'R2',
+            lat: 49.01,
+            lon: 8.01,
+            source: 'bw',
+            mode: 'sev',
+            platform: 'A',
+          },
+        ],
+      },
+      { stops: [{ lid: 't3', name: 'T3', lat: 49.02, lon: 8.02 }] },
+    ]);
+    expect(state.allStops.has('r1')).toBe(false);
+    expect(state.allStops.get('r2').data.mode).toBe('sev');
+    expect(state.allStops.get('r2').data.source).toBe('bw');
+    expect(state.allStops.get('t3').data.source).toBe('trains');
+    expect(state.allStops.get('t3').data.mode).toBe('rail');
+  });
+});
+
+describe('stopsLayer.reloadForTrainMode', () => {
+  it('returns early without a stop layer', () => {
+    state.stopLayer = null;
+    stopsLayer.reloadForTrainMode(true);
+    expect(getStops).not.toHaveBeenCalled();
+  });
+
+  it('removes rail stops and reloads when enabling trains', async () => {
+    state.stopLayer = makeLayerMock();
+    state.map = makeMapMock(15);
+    const railMarker = { remove: vi.fn() };
+    const busMarker = { remove: vi.fn() };
+    state.allStops.set('rail1', { marker: railMarker, data: { lid: 'rail1', mode: 'rail' } });
+    state.allStops.set('bus1', { marker: busMarker, data: { lid: 'bus1', mode: 'bus' } });
+    state.allStops.set('nodata', { marker: { remove: vi.fn() }, data: null });
+    state.trainsEnabled = true;
+    getStops.mockResolvedValue({ stops: [] });
+    stopsLayer.reloadForTrainMode(true);
+    expect(railMarker.remove).toHaveBeenCalledOnce();
+    expect(state.allStops.has('rail1')).toBe(false);
+    expect(state.allStops.has('bus1')).toBe(true);
+    expect(state.allStops.has('nodata')).toBe(true);
+    await vi.waitFor(() =>
+      expect(getStops).toHaveBeenCalledWith(49.34, 8.66, 1000, null, ['bus', 'sev', 'rail']),
+    );
+  });
+
+  it('removes rail stops without fetching when disabling or zoomed out', () => {
+    state.stopLayer = makeLayerMock();
+    state.map = makeMapMock(15);
+    const railMarker = { remove: vi.fn() };
+    state.allStops.set('rail1', { marker: railMarker, data: { lid: 'rail1', mode: 'rail' } });
+    stopsLayer.reloadForTrainMode(false);
+    expect(railMarker.remove).toHaveBeenCalledOnce();
+    expect(getStops).not.toHaveBeenCalled();
+    state.map = makeMapMock(13);
+    stopsLayer.reloadForTrainMode(true);
+    expect(getStops).not.toHaveBeenCalled();
   });
 });

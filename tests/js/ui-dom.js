@@ -19,6 +19,7 @@ export function buildPanelDom() {
         <div id="detail-delay"></div>
         <button id="detail-share">share</button>
       </div>
+      <div id="stop-sources" hidden></div>
       <nav>
         <button id="tab-stops"></button>
         <button id="tab-departures"></button>

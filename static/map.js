@@ -1,5 +1,5 @@
 import { CONFIG } from './config.js';
-import { state, settings, t, getDelayClass, getDelayText } from './state.js';
+import { state, settings, t, getDelayClass, getDelayText, stopsAreDuplicates } from './state.js';
 import { api, trackedFetch } from './api.js';
 import { ui } from './ui.js';
 import * as refresh from './refresh.js';
@@ -552,14 +552,27 @@ function _cancelMarkerAnim(entry) {
 // Provider selection also hides stops/search entries from a disabled source.
 // Sources without a tag (legacy cache / HAFAS stop payloads) stay visible.
 export function providerAllows(source) {
-  if (!source) return true;
+  if (!source || source === 'trains') return true;
+  // Non-bus sources (trains) are controlled by their own toggle, not provider settings.
   var enabled = settings._enabledSourceIds();
   return enabled === null || enabled.indexOf(source) >= 0;
 }
 
 // === STOPS LAYER ===
-var STOPS_CACHE_KEY = 'busradar_stops_v2';
+var STOPS_CACHE_KEY = 'busradar_stops_v4';
 var STOPS_CACHE_TTL = 24 * 60 * 60 * 1000;
+var STOP_DEDUP_CELL_DEG = 0.001;
+
+function modeAllows(stop) {
+  if (!stop || stop.mode !== 'rail') return true;
+  return !!state.trainsEnabled;
+}
+
+function stopPlatformSuffix(stop) {
+  if (!stop || !stop.platform) return '';
+  var prefix = stop.mode === 'rail' ? t('track_prefix') : t('platform_prefix');
+  return ' (' + prefix + ' ' + stop.platform + ')';
+}
 
 export var trainMarkers = {
   _ensureLayer: function () {
@@ -668,8 +681,12 @@ export var trainMarkers = {
 export var stopsLayer = {
   minZoom: 14,
   _cacheBuiltAt: null,
+  _dedupGrid: new Map(),
+  _dedupCells: new Map(),
 
   init: function () {
+    this._dedupGrid.clear();
+    this._dedupCells.clear();
     state.stopLayer = L.layerGroup().addTo(state.map);
     var self = this;
     state.map.on('zoomend', function () {
@@ -726,21 +743,112 @@ export var stopsLayer = {
     } catch (e) {}
   },
 
+  _stopCell: function (lat, lon) {
+    return (
+      Math.floor(Number(lat) / STOP_DEDUP_CELL_DEG) +
+      ',' +
+      Math.floor(Number(lon) / STOP_DEDUP_CELL_DEG)
+    );
+  },
+
+  _indexStop: function (lid, stop) {
+    var key = this._stopCell(stop.lat, stop.lon);
+    this._dedupCells.set(lid, key);
+    var bucket = this._dedupGrid.get(key);
+    if (!bucket) {
+      bucket = [];
+      this._dedupGrid.set(key, bucket);
+    }
+    bucket.push(lid);
+  },
+
+  _unindexStop: function (lid) {
+    var key = this._dedupCells.get(lid);
+    if (key === undefined) return;
+    this._dedupCells.delete(lid);
+    var bucket = this._dedupGrid.get(key);
+    this._dedupGrid.set(
+      key,
+      bucket.filter(function (id) {
+        return id !== lid;
+      }),
+    );
+  },
+
+  _findDuplicates: function (stop) {
+    var cellLat = Math.floor(Number(stop.lat) / STOP_DEDUP_CELL_DEG);
+    var cellLon = Math.floor(Number(stop.lon) / STOP_DEDUP_CELL_DEG);
+    var out = [];
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        var bucket = this._dedupGrid.get(cellLat + dy + ',' + (cellLon + dx));
+        if (!bucket) continue;
+        bucket.forEach(function (lid) {
+          var entry = state.allStops.get(lid);
+          if (entry && stopsAreDuplicates(stop, entry.data)) {
+            out.push({ lid: lid, entry: entry });
+          }
+        });
+      }
+    }
+    return out;
+  },
+
+  _addAlternate: function (target, stop) {
+    if (!target || !stop || !stop.lid) return;
+    if (!target.alternates) target.alternates = [];
+    var source = String(stop.source || '');
+    var exists = target.alternates.some(function (alt) {
+      return alt.lid === stop.lid && String(alt.source || '') === source;
+    });
+    if (exists) return;
+    var alt = {};
+    Object.keys(stop).forEach(function (key) {
+      if (key !== 'alternates' && key.charAt(0) !== '_') alt[key] = stop[key];
+    });
+    target.alternates.push(alt);
+  },
+
   addStopMarker: function (stop, fromServerCache) {
-    if (state.allStops.has(stop.lid)) return;
-    if (!providerAllows(stop.source)) return;
+    var existing = state.allStops.get(stop.lid);
+    if (existing) {
+      if (fromServerCache && !existing._serverCache) {
+        existing._serverCache = true;
+        existing.data = stop;
+      }
+      return false;
+    }
+    if (!providerAllows(stop.source)) return false;
+    if (!modeAllows(stop)) return false;
+    var dups = stopsLayer._findDuplicates(stop);
+    if (dups.length) {
+      if (!fromServerCache) {
+        var targetData = dups[0].entry.data;
+        if (targetData.board_source !== String(stop.source || '')) {
+          stopsLayer._addAlternate(targetData, stop);
+        }
+        return false;
+      }
+      dups.forEach(function (dup) {
+        if (!dup.entry._serverCache) {
+          stopsLayer._removeCachedStop(dup.lid, dup.entry);
+        }
+      });
+    }
     // Tooltip as a DOM node with textContent, NOT a string: Leaflet renders a
     // string tooltip via innerHTML, which would interpret HTML in the untrusted
     // HAFAS stop name / platform label (stored-XSS surface). A text node can't.
     var labelEl = document.createElement('span');
-    labelEl.textContent =
-      stop.name + (stop.platform ? ' (' + t('platform_prefix') + ' ' + stop.platform + ')' : '');
+    labelEl.textContent = stop.name + stopPlatformSuffix(stop);
+    var markerClass = 'stop-marker';
+    if (stop.mode === 'rail') markerClass += ' stop-marker--rail';
+    else if (stop.mode === 'sev') markerClass += ' stop-marker--sev';
     var m = L.circleMarker([stop.lat, stop.lon], {
       radius: 6,
       fillOpacity: 1,
       weight: 1.5,
       interactive: true,
-      className: 'stop-marker',
+      className: markerClass,
     });
     m.bindTooltip(labelEl, { className: 'stop-tooltip', direction: 'top', offset: [0, -6] });
     m.on('click', function () {
@@ -753,11 +861,14 @@ export var stopsLayer = {
       data: stop,
       _serverCache: !!fromServerCache,
     });
+    stopsLayer._indexStop(stop.lid, stop);
+    return true;
   },
 
   _removeCachedStop: function (lid, entry) {
     if (entry.marker) entry.marker.remove();
     state.allStops.delete(lid);
+    stopsLayer._unindexStop(lid);
   },
 
   _pruneMissingStops: function (lat, lon, radius, serverLids) {
@@ -793,6 +904,8 @@ export var stopsLayer = {
       if (entry.marker) entry.marker.remove();
     });
     state.allStops.clear();
+    this._dedupGrid.clear();
+    this._dedupCells.clear();
     this._lastKey = null;
     this._lastFetch = 0;
     this.loadFromCache();
@@ -804,6 +917,29 @@ export var stopsLayer = {
     }
   },
 
+  _removeStopsByMode: function (mode) {
+    state.allStops.forEach(function (entry, lid) {
+      if (entry.data && entry.data.mode === mode) {
+        stopsLayer._removeCachedStop(lid, entry);
+      }
+    });
+  },
+
+  reloadForTrainMode: function (enabled) {
+    if (!state.stopLayer) return;
+    stopsLayer._removeStopsByMode('rail');
+    if (enabled) {
+      this._lastKey = null;
+      this._lastFetch = 0;
+      if (state.map && state.map.getZoom() >= this.minZoom) {
+        var center = state.map.getCenter();
+        var bounds = state.map.getBounds();
+        var radius = Math.round(center.distanceTo(bounds.getNorthEast()));
+        this.loadAll(center.lat, center.lng, Math.min(radius, 20000));
+      }
+    }
+  },
+
   loadAll: function (lat, lon, radius) {
     if (state.map.getZoom() < this.minZoom) return;
     var now = Date.now();
@@ -812,8 +948,10 @@ export var stopsLayer = {
     this._lastFetch = now;
     this._lastKey = key;
     var r = radius || 5000;
+    var enabledSources = settings._enabledSourceIds();
+    var modes = state.trainsEnabled ? ['bus', 'sev', 'rail'] : ['bus', 'sev'];
     api
-      .getStops(lat, lon, r)
+      .getStops(lat, lon, r, enabledSources, modes)
       .then(function (data) {
         var stops = data.stops || [];
         var versionChanged = stopsLayer._syncServerCacheVersion(data.builtAt);
@@ -823,9 +961,7 @@ export var stopsLayer = {
         });
         var added = false;
         stops.forEach(function (stop) {
-          if (state.allStops.has(stop.lid)) return;
-          stopsLayer.addStopMarker(stop, true);
-          added = true;
+          if (stopsLayer.addStopMarker(stop, true)) added = true;
         });
         var removed = stopsLayer._pruneMissingStops(lat, lon, r, serverLids);
         if (added || removed || versionChanged) stopsLayer.saveToCache();
@@ -842,11 +978,23 @@ export var stopsLayer = {
         if (state.allStops.has(s.lid)) return;
         if (!s.source) s.source = v.source;
         if (!providerAllows(s.source)) return;
-        stopsLayer.addStopMarker(s);
-        added = true;
+        if (stopsLayer.addStopMarker(s)) added = true;
       });
     });
     if (added) stopsLayer.saveToCache();
+  },
+
+  updateTrainStops: function (trains) {
+    if (!state.trainsEnabled) return;
+    trains.forEach(function (train) {
+      (train.stops || []).forEach(function (s) {
+        if (!s.lid || s.lat === 0 || s.lon === 0) return;
+        if (!s.source) s.source = train.source || 'trains';
+        if (!s.mode) s.mode = 'rail';
+        if (!providerAllows(s.source)) return;
+        stopsLayer.addStopMarker(s);
+      });
+    });
   },
 };
 
