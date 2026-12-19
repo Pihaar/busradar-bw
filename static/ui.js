@@ -16,6 +16,8 @@ import {
   extractHafasMessages,
   summarizeStopChanges,
   collapseReplacementStops,
+  stopPlatforms,
+  HAFAS_PARTIAL_CANCELLATION_CODE,
   SSE_BOARD_DUR,
 } from './state.js';
 import { api, urlState, trackedFetch } from './api.js';
@@ -37,6 +39,33 @@ function stopPlatformSuffix(stop) {
   if (!stop || !stop.platform) return '';
   var prefix = stop.mode === 'rail' ? t('track_prefix') : t('platform_prefix');
   return ' (' + prefix + ' ' + stop.platform + ')';
+}
+
+function _journeyStopPlatform(stop) {
+  var p = stopPlatforms(stop);
+  var arr = p.arrival;
+  var dep = p.departure;
+  var current = arr && dep && arr !== dep ? arr + ' / ' + dep : arr || dep;
+  if (stop.platformFrom) {
+    return { current: stop.platformTo, from: String(stop.platformFrom) };
+  }
+  return { current: current, from: '' };
+}
+
+function _isBusProduct(prod) {
+  var ctx = prod.prodCtx || {};
+  var text = [ctx.catOutL, ctx.catOut, ctx.catIn, prod.name].join(' ');
+  if (/bus/i.test(text)) return true;
+  if (text.trim()) return false;
+  return prod.cls === 32 || prod.cls === 128;
+}
+
+function _journeyPlatformPrefix(data) {
+  var common = data.common || {};
+  var journey = data.journey || {};
+  var prodL = common.prodL || [];
+  var prod = prodL[journey.prodX] || {};
+  return _isBusProduct(prod) ? t('platform_prefix') : t('track_prefix');
 }
 
 function boardSourceForStop(stop) {
@@ -1110,9 +1139,9 @@ export var ui = {
       this.stopList.appendChild(progressEl);
     }
 
+    var platformLabel = _journeyPlatformPrefix(data);
     var msgs = extractHafasMessages(common, journey.msgL, rawStopL);
     var stopChanges = summarizeStopChanges(common, rawStopL);
-    var banners = msgs.journeyLevel.slice();
     var replacedSet = Object.create(null);
     stopChanges.replaced.forEach(function (name) {
       replacedSet[name] = true;
@@ -1120,15 +1149,19 @@ export var ui = {
     var omittedStops = stopChanges.cancelled.filter(function (name) {
       return !replacedSet[name];
     });
+    var hasOmittedStops = omittedStops.length > 0;
+    var banners = msgs.journeyLevel.filter(function (m) {
+      return m.code !== HAFAS_PARTIAL_CANCELLATION_CODE || hasOmittedStops;
+    });
     if (omittedStops.length > 0) {
       banners.push({
         text: t('journey_cancelled_stops', { stops: omittedStops.join(', ') }),
         kind: 'cancelled',
       });
     }
-    if (stopChanges.replaced.length > 0) {
+    if (stopChanges.changed.length > 0) {
       banners.push({
-        text: t('journey_changed_stops', { stops: stopChanges.replaced.join(', ') }),
+        text: t('journey_changed_stops', { stops: stopChanges.changed.join(', ') }),
         kind: 'changed',
       });
     }
@@ -1157,7 +1190,7 @@ export var ui = {
 
       var isChanged = !!stop.isChanged;
       var isCancelled = !!(stop.dCncl || stop.aCncl || stop.isCncl);
-      var isAdditional = !!stop.isAdd && !isChanged;
+      var isAdditional = !!stop.isAdd && !isChanged && !stop.isReplacement;
 
       var li = document.createElement('li');
       li.className =
@@ -1187,6 +1220,19 @@ export var ui = {
       var nameEl = document.createElement('div');
       nameEl.className = 'stop-name';
       nameEl.textContent = loc.name || t('stop_fallback', { idx: idx + 1 });
+
+      var platform = _journeyStopPlatform(stop);
+      if (platform.current) {
+        var platformEl = document.createElement('div');
+        platformEl.className = 'stop-platform';
+        if (platform.from) {
+          platformEl.classList.add('stop-platform--changed');
+          platformEl.textContent = platformLabel + ' ' + platform.from + ' → ' + platform.current;
+        } else {
+          platformEl.textContent = platformLabel + ' ' + platform.current;
+        }
+        info.appendChild(platformEl);
+      }
 
       var timesEl = document.createElement('div');
       timesEl.className = 'stop-times';
@@ -1401,7 +1447,23 @@ export var ui = {
     var parts = [];
     for (var i = 0; i < stopL.length; i++) {
       var s = stopL[i];
-      parts.push((s.locX != null ? s.locX : '') + '@' + (s.dTimeS || s.aTimeS || ''));
+      var p = stopPlatforms(s);
+      parts.push(
+        (s.locX != null ? s.locX : '') +
+          '@' +
+          (s.dTimeS || s.aTimeS || '') +
+          '@' +
+          [
+            p.arrivalScheduled,
+            p.arrivalRealtime,
+            p.departureScheduled,
+            p.departureRealtime,
+            s.platformFrom,
+            s.platformTo,
+            s.isChanged,
+            s.isReplacement,
+          ].join('/'),
+      );
     }
     return stopL.length + '#' + parts.join('|');
   },

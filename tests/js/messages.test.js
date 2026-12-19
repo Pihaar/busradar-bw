@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { extractHafasMessages, summarizeStopChanges, collapseReplacementStops } from './utils.js';
+import {
+  extractHafasMessages,
+  summarizeStopChanges,
+  collapseReplacementStops,
+  stopPlatforms,
+} from './utils.js';
 
 describe('extractHafasMessages', () => {
   function makeCommon(remL, himL) {
@@ -19,7 +24,7 @@ describe('extractHafasMessages', () => {
     expect(extractHafasMessages({}, [], [])).toEqual({ journeyLevel: [], perStopByLocX: {} });
   });
 
-  it('filters IGNORE_CODES (ae, au, az, ai, ac, ib, ic, ad, ii, ij) case-insensitive', () => {
+  it('filters IGNORE_CODES (ae, au, az, ai, ac, ib, ic, ad, ii, ij, ka) case-insensitive', () => {
     var codes = [
       'ae',
       'au',
@@ -31,11 +36,13 @@ describe('extractHafasMessages', () => {
       'ad',
       'ii',
       'ij',
+      'ka',
       'AE',
       'Au',
       'IB',
       'AD',
       'II',
+      'KA',
     ];
     var remL = codes.map(function (c) {
       return { code: c, txtN: 'text for ' + c };
@@ -100,7 +107,7 @@ describe('extractHafasMessages', () => {
     expect(result.journeyLevel[0].text).toBe('Behindertengerecht');
   });
 
-  it('labels known internal type I metadata, drops unknown internal entries', () => {
+  it('labels known internal type I metadata, drops unknown and KA entries', () => {
     var remL = [
       { type: 'I', code: 'RT', txtN: '38428' },
       { type: 'I', code: 'FD', txtN: '038428' },
@@ -115,11 +122,7 @@ describe('extractHafasMessages', () => {
       result.journeyLevel.map(function (m) {
         return m.text;
       }),
-    ).toEqual([
-      'Zugnummer: 38428',
-      'Fahrzeugumlauf: 038428',
-      'Kursabschnitt: 0;0;0;0;0;0 (Bruchsal - Lingenfeld)',
-    ]);
+    ).toEqual(['Zugnummer: 38428', 'Fahrzeugumlauf: 038428']);
   });
 
   it('truncates txtN > 500 chars (trim before slice)', () => {
@@ -274,6 +277,7 @@ describe('extractHafasMessages', () => {
       cancelled: ['A'],
       additional: ['B'],
       replaced: [],
+      changed: [],
     });
   });
 
@@ -287,6 +291,7 @@ describe('extractHafasMessages', () => {
       cancelled: ['A'],
       additional: ['A'],
       replaced: ['A'],
+      changed: [],
     });
   });
 
@@ -295,11 +300,13 @@ describe('extractHafasMessages', () => {
       cancelled: [],
       additional: [],
       replaced: [],
+      changed: [],
     });
     expect(summarizeStopChanges({ locL: [] }, [{ locX: 0, dCncl: true }])).toEqual({
       cancelled: [],
       additional: [],
       replaced: [],
+      changed: [],
     });
   });
 
@@ -328,9 +335,9 @@ describe('extractHafasMessages', () => {
   it('collapseReplacementStops pairs one added stop once and prefers the nearest add', () => {
     var common = { locL: [{ name: 'A' }] };
     var out1 = collapseReplacementStops(common, [
-      { locX: 0, dCncl: true },
-      { locX: 0, dCncl: true },
-      { locX: 0, isAdd: true },
+      { locX: 0, aCncl: true, dTimeS: '100000' },
+      { locX: 0, dCncl: true, dTimeS: '100000' },
+      { locX: 0, isAdd: true, dTimeS: '100100' },
     ]);
     // first cancel pairs with the only add; second cancel stays cancelled.
     expect(out1.map((s) => [s.locX, !!s.isChanged, !!s.dCncl, !!s.isAdd])).toEqual([
@@ -338,9 +345,9 @@ describe('extractHafasMessages', () => {
       [0, true, false, true],
     ]);
     var out2 = collapseReplacementStops(common, [
-      { locX: 0, dCncl: true },
-      { locX: 0, isAdd: true },
-      { locX: 0, isAdd: true },
+      { locX: 0, isCncl: true, dTimeS: '100000' },
+      { locX: 0, isAdd: true, dTimeS: '100100' },
+      { locX: 0, isAdd: true, dTimeS: '100200' },
     ]);
     // nearest add is changed; the other remains a genuine additional stop.
     expect(out2.map((s) => [s.locX, !!s.isChanged, !!s.isAdd])).toEqual([
@@ -348,6 +355,194 @@ describe('extractHafasMessages', () => {
       [0, false, true],
     ]);
     expect(collapseReplacementStops(null, null)).toEqual([]);
+  });
+
+  it('summarizeStopChanges marks plan-time and platform changes only', () => {
+    var common = { locL: [{ name: 'A' }, { name: 'B' }] };
+    var timeChanged = summarizeStopChanges(common, [
+      { locX: 0, dTimeS: '100000', dCncl: true },
+      { locX: 0, dTimeS: '100200', isAdd: true },
+    ]);
+    expect(timeChanged).toEqual({
+      cancelled: ['A'],
+      additional: ['A'],
+      replaced: ['A'],
+      changed: ['A'],
+    });
+    var platformChanged = summarizeStopChanges(common, [
+      { locX: 1, aPlatfS: '2', dCncl: true },
+      { locX: 1, aPlatfR: '3', isAdd: true },
+    ]);
+    expect(platformChanged.changed).toEqual(['B']);
+    var realtimeOnly = summarizeStopChanges(common, [
+      { locX: 1, dTimeS: '100000', dTimeR: '100500', dCncl: true },
+      { locX: 1, dTimeS: '100000', dTimeR: '100500', isAdd: true },
+    ]);
+    expect(realtimeOnly).toEqual({
+      cancelled: ['B'],
+      additional: ['B'],
+      replaced: ['B'],
+      changed: [],
+    });
+  });
+
+  it('summarizeStopChanges deduplicates repeated paired names', () => {
+    var common = { locL: [{ name: 'A' }] };
+    var result = summarizeStopChanges(common, [
+      { locX: 0, dTimeS: '100000', dCncl: true },
+      { locX: 0, dTimeS: '100200', isAdd: true },
+      { locX: 0, dTimeS: '100000', aCncl: true },
+      { locX: 0, dTimeS: '100300', isAdd: true },
+    ]);
+    expect(result.replaced).toEqual(['A']);
+    expect(result.changed).toEqual(['A']);
+  });
+
+  it('collapseReplacementStops keeps realtime-only pairs as plain replacement stops', () => {
+    var common = { locL: [{ name: 'A' }] };
+    var original = { locX: 0, dTimeS: '100000', dCncl: true };
+    var added = { locX: 0, dTimeS: '100000', dTimeR: '100400', isAdd: true };
+    var out = collapseReplacementStops(common, [original, added]);
+    expect(out).toHaveLength(1);
+    expect(out[0].isReplacement).toBe(true);
+    expect(out[0].isChanged).toBeUndefined();
+    expect(out[0].platformFrom).toBeUndefined();
+    expect(out[0].locX).toBe(0);
+  });
+
+  it('collapseReplacementStops records arrival and departure platform changes', () => {
+    var common = { locL: [{ name: 'A' }] };
+    var arr = collapseReplacementStops(common, [
+      { locX: 0, aPlatfS: '2', dTimeS: '100000', dCncl: true },
+      { locX: 0, aPlatfR: '3', dTimeS: '100000', isAdd: true },
+    ]);
+    expect(arr[0].isChanged).toBe(true);
+    expect(arr[0].platformFrom).toBe('2');
+    expect(arr[0].platformTo).toBe('3');
+    var dep = collapseReplacementStops(common, [
+      { locX: 0, dPlatfS: '8', dTimeS: '100000', dCncl: true },
+      { locX: 0, dPlatfR: '9', dTimeS: '100000', isAdd: true },
+    ]);
+    expect(dep[0].platformFrom).toBe('8');
+    expect(dep[0].platformTo).toBe('9');
+  });
+
+  it('collapseReplacementStops ignores missing platform values and missing new plan times', () => {
+    var common = { locL: [{ name: 'A' }, { name: 'B' }] };
+    // arrival platform present on only one side, departure identical -> no change
+    var same = collapseReplacementStops(common, [
+      { locX: 0, aPlatfS: '2', dPlatfS: '2', dTimeS: '100000', dCncl: true },
+      { locX: 0, dPlatfR: '2', isAdd: true },
+    ]);
+    expect(same[0].isChanged).toBeUndefined();
+    // old plan departure exists, replacement has none -> not flagged via time
+    var missing = collapseReplacementStops(common, [
+      { locX: 1, dTimeS: '110000', dCncl: true },
+      { locX: 1, isAdd: true },
+    ]);
+    expect(missing[0].isChanged).toBeUndefined();
+  });
+
+  it('collapseReplacementStops flags arrival-only and departure-only plan time changes', () => {
+    var common = { locL: [{ name: 'A' }, { name: 'B' }] };
+    var arr = collapseReplacementStops(common, [
+      { locX: 0, aTimeS: '100000', dTimeS: '100100', dCncl: true },
+      { locX: 0, aTimeS: '100200', dTimeS: '100100', isAdd: true },
+    ]);
+    expect(arr[0].isChanged).toBe(true);
+    var dep = collapseReplacementStops(common, [
+      { locX: 1, aTimeS: '110000', dTimeS: '110100', dCncl: true },
+      { locX: 1, aTimeS: '110000', dTimeS: '110200', isAdd: true },
+    ]);
+    expect(dep[0].isChanged).toBe(true);
+  });
+
+  it('stopPlatforms normalizes rail and bus field names plus object values', () => {
+    expect(
+      stopPlatforms({
+        aPlatfS: ' 2 ',
+        aPlatfR: '3',
+        dPlatfS: 4,
+        dPlatfR: undefined,
+      }),
+    ).toEqual({
+      arrival: '3',
+      departure: '4',
+      arrivalScheduled: '2',
+      arrivalRealtime: '3',
+      departureScheduled: '4',
+      departureRealtime: '',
+    });
+    expect(
+      stopPlatforms({
+        aPltfS: { type: 'PL', txt: ' E ' },
+        dPltfR: { type: 'PL' },
+      }),
+    ).toEqual({
+      arrival: 'E',
+      departure: '',
+      arrivalScheduled: 'E',
+      arrivalRealtime: '',
+      departureScheduled: '',
+      departureRealtime: '',
+    });
+    expect(stopPlatforms({})).toEqual({
+      arrival: '',
+      departure: '',
+      arrivalScheduled: '',
+      arrivalRealtime: '',
+      departureScheduled: '',
+      departureRealtime: '',
+    });
+  });
+
+  it('collapseReplacementStops handles bus short platform fields and objects', () => {
+    var common = { locL: [{ name: 'A' }] };
+    var out = collapseReplacementStops(common, [
+      { locX: 0, dTimeS: '100000', dPltfS: { type: 'PL', txt: '2' }, dCncl: true },
+      { locX: 0, dTimeS: '100000', dPltfR: { type: 'PL', txt: '3' }, isAdd: true },
+    ]);
+    expect(out[0].isChanged).toBe(true);
+    expect(out[0].platformFrom).toBe('2');
+    expect(out[0].platformTo).toBe('3');
+    var same = collapseReplacementStops(common, [
+      { locX: 0, dPltfS: { type: 'PL' }, dCncl: true },
+      { locX: 0, dPltfR: { type: 'PL' }, isAdd: true },
+    ]);
+    expect(same[0].isChanged).toBeUndefined();
+  });
+
+  it('collapseReplacementStops marks normal stops with scheduled/realtime platform changes', () => {
+    var common = { locL: [{ name: 'A' }, { name: 'B' }, { name: 'C' }, { name: 'D' }] };
+    var arr = { locX: 0, dTimeS: '100000', aPlatfS: '2', aPlatfR: '3' };
+    var dep = { locX: 1, dTimeS: '110000', dPltfS: '4', dPltfR: '5' };
+    var unchanged = { locX: 2, dTimeS: '120000', dPlatfS: '1', dPlatfR: '1' };
+    var cancelled = { locX: 3, dTimeS: '130000', aPlatfS: '1', aPlatfR: '2', dCncl: true };
+    var out = collapseReplacementStops(common, [arr, dep, unchanged, cancelled]);
+    expect(out[0].isChanged).toBe(true);
+    expect(out[0].platformFrom).toBe('2');
+    expect(out[0].platformTo).toBe('3');
+    expect(arr.isChanged).toBeUndefined();
+    expect(out[1].isChanged).toBe(true);
+    expect(out[1].platformFrom).toBe('4');
+    expect(out[1].platformTo).toBe('5');
+    expect(out[2]).toBe(unchanged);
+    expect(out[3]).toBe(cancelled);
+    expect(out[3].isChanged).toBeUndefined();
+  });
+
+  it('summarizeStopChanges reports normal platform changes as changed, not replaced', () => {
+    var common = { locL: [{ name: 'A' }, { name: 'B' }, { name: 'A' }] };
+    var result = summarizeStopChanges(common, [
+      { locX: 0, aPlatfS: '2', aPlatfR: '3' },
+      { locX: 1, dPltfS: '4', dPltfR: '5' },
+      { locX: 2, aPlatfS: '1', aPlatfR: '1' },
+      { locX: 2, dTimeS: '100000', dCncl: true },
+      { locX: 2, dTimeS: '100200', isAdd: true },
+      { locX: 2, aPlatfS: '7', aPlatfR: '8', isAdd: true },
+    ]);
+    expect(result.replaced).toEqual(['A']);
+    expect(result.changed).toEqual(['A', 'B']);
   });
 
   it('non-Rundkurs, fLocX <= firstLocX but tLocX < lastLocX → per-stop (right && arm)', () => {

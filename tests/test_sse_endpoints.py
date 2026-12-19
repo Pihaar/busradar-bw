@@ -317,6 +317,82 @@ class TestStreamViewport:
         assert rate_limited == 5
 
 
+# === POST /api/stream/refresh ===
+
+
+class TestStreamRefresh:
+    HEADERS = {"Origin": "http://localhost:8000", "Content-Type": "application/json"}
+
+    async def _headers(self, sub):
+        return {**self.HEADERS, "Cookie": f"__Host-busradar_sse={sub.connection_id}"}
+
+    @pytest.mark.asyncio
+    async def test_missing_origin_returns_403(self, client, fresh_registry):
+        resp = await client.post(
+            "/api/stream/refresh", headers={"Content-Type": "application/json"}
+        )
+        assert resp.status_code == 403
+        assert resp.json()["error"] == "origin_mismatch"
+
+    @pytest.mark.asyncio
+    async def test_missing_cookie_returns_401(self, client, fresh_registry):
+        resp = await client.post("/api/stream/refresh", headers=self.HEADERS)
+        assert resp.status_code == 401
+        assert resp.json()["error"] == "missing_cookie"
+
+    @pytest.mark.asyncio
+    async def test_pokes_only_this_subscriber_and_resets_report_only_anchor(
+        self, client, fresh_registry, monkeypatch
+    ):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        other = await fresh_registry.subscribe("127.0.0.2")
+        sub.last_emitted_tick_push_seq = 100
+        pokes = []
+
+        async def fake_poke(s):
+            pokes.append(s.connection_id)
+
+        monkeypatch.setattr(fanout, "poke", fake_poke)
+        fired = {"count": 0}
+
+        async def fake_fire_tick():
+            fired["count"] += 1
+
+        monkeypatch.setattr(fanout, "fire_tick", fake_fire_tick)
+        resp = await client.post("/api/stream/refresh", headers=await self._headers(sub))
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        assert pokes == [sub.connection_id]
+        assert fired["count"] == 0
+        assert sub.last_emitted_tick_push_seq is None
+        assert other.last_emitted_tick_push_seq is None  # untouched, not poked
+
+    @pytest.mark.asyncio
+    async def test_body_too_large_returns_413(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        big = '{"x":"' + ("y" * 5000) + '"}'
+        resp = await client.post(
+            "/api/stream/refresh", content=big, headers=await self._headers(sub)
+        )
+        assert resp.status_code == 413
+        assert resp.json()["error"] == "body_too_large"
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_per_subscriber(self, client, fresh_registry):
+        sub = await fresh_registry.subscribe("127.0.0.1")
+        headers = await self._headers(sub)
+        accepted = limited = 0
+        for _ in range(20):
+            r = await client.post("/api/stream/refresh", headers=headers)
+            if r.status_code == 200:
+                accepted += 1
+            elif r.status_code == 429:
+                limited += 1
+                assert r.json()["scope"] == "subscriber"
+        assert accepted == 15
+        assert limited == 5
+
+
 # === POST /api/stream/trains ===
 
 

@@ -201,6 +201,38 @@ describe('_handleVehiclesPayload — server time', () => {
     expect(state.serverTimeMin).toBeNull();
   });
 
+  it('drops a buffered stale vehicles frame without touching markers or status', () => {
+    state.serverTimeMin = 600; // 10:00
+    state.serverTimeStamp = Date.now();
+    state.lastUpdate = 123;
+    feed({ vehicles: [{ jid: 'X' }], serverTime: '095000' }); // 10 min behind
+    expect(markersMock.updateAll).not.toHaveBeenCalled();
+    expect(statusMock.updateStatus).not.toHaveBeenCalled();
+    expect(state.lastUpdate).toBe(123);
+    expect(state.serverTimeMin).toBe(600);
+  });
+
+  it('accepts a fresh frame across midnight when serverDate advances', () => {
+    state.serverDate = '20261219';
+    state.serverTimeMin = 1435; // 23:55
+    state.serverTimeStamp = Date.now();
+    feed({ vehicles: [], serverTime: '000500', serverDate: '20261220' });
+    expect(markersMock.updateAll).toHaveBeenCalled();
+  });
+
+  it('treats a >12h clock difference without serverDate as a midnight wrap', () => {
+    state.serverTimeMin = 1435;
+    state.serverTimeStamp = Date.now();
+    feed({ vehicles: [], serverTime: '000500' });
+    expect(markersMock.updateAll).toHaveBeenCalled();
+  });
+
+  it('accepts a follow-up frame when serverDate is present but omitted on the payload', () => {
+    feed({ vehicles: [], serverTime: '120000', serverDate: '20260801' });
+    feed({ vehicles: [], serverTime: '120100' });
+    expect(markersMock.updateAll).toHaveBeenCalledTimes(2);
+  });
+
   it('appVersion carried on a vehicles frame is recorded', () => {
     feed({ vehicles: [], appVersion: 'v9.9.9' });
     expect(state._appVersion).toBe('v9.9.9');

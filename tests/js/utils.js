@@ -12,4 +12,5 @@ export {
   extractHafasMessages,
   summarizeStopChanges,
   collapseReplacementStops,
+  stopPlatforms,
 } from '../../static/state.js';

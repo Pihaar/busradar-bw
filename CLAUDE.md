@@ -274,6 +274,13 @@ Flask/Polling und ohne Docker. Aktuelle Dateiliste und Endpunkte stehen im READM
   POSTs zurück.
 - **CORS:** Der HAFAS-Endpunkt sendet keine CORS-Header, daher der eigene Proxy
   (direkter Browser-Fetch scheitert).
+- **SSE-Pull/Resume:** `POST /api/stream/refresh` setzt den REPORT_ONLY-Anker zurück und
+  weckt per `fanout.poke(sub)` nur diesen Subscriber (kein globales `fire_tick`), der
+  SSE-Loop holt den aktuellen Viewport sofort. Der Client sendet den Pull bei längerer
+  Unsichtbarkeit, veralteter `lastUpdate` (Ticker/Visible) sowie `online`, führt einen
+  5-s-Watchdog und fällt sonst auf `_forceReconnect` zurück. Gepufferte alte
+  `vehicles`-Frames werden anhand des `serverTime`-Rückstands verworfen und zählen nicht
+  als frisch; `busradarDump.sse.pullPending` zeigt einen offenen Pull-Watchdog.
 
 ### Multi-Source (`BUSRADAR_HAFAS_SOURCES`)
 
@@ -302,7 +309,7 @@ damit auch die Karten-Ecken abgedeckt sind.
   Server-Rebuild ersetzt `stops_cache.json` vollständig; `/api/stops` liefert `builtAt`
   (`built_at`). Der Builder vergleicht einen order-unabhängigen `content_hash` und behält
   `built_at` bei unveränderten Stops bei; `checked_at` wird bei jedem erfolgreichen Rebuild
-  aktualisiert und steuert die 3-Uhr-Stale-Prüfung. Der Client speichert `builtAt` mit dem
+  aktualisiert und steuert die wöchentliche Sonntag-3-Uhr-Stale-Prüfung. Der Client speichert `builtAt` mit dem
   localStorage-Cache, verwirft bei geändertem `builtAt` alle Server-Cache-Halte (Map +
   localStorage) und entfernt zusätzlich bei jeder `/api/stops`-Antwort nicht mehr gelieferte
   Server-Cache-Halte im Abfrage-Radius (`_syncServerCacheVersion`, `_pruneMissingStops`).
@@ -323,7 +330,10 @@ damit auch die Karten-Ecken abgedeckt sind.
   Fahrzeugen; bei mehr als 1000 aktiven Bussen einer DB-Quelle wäre eine Tile-Abfrage
   nötig.
 - **Dedup:** primär über die JID-Fahrtdaten (Linie, Datum, Start-/Endzeit); der Datensatz mit
-  Echtzeit gewinnt. Fahrzeuge derselben Quelle werden weder über die Fahrtdaten noch über die
+  Echtzeit gewinnt. Multi-Source-Fetches nutzen mindestens einen 15-km-Suchring
+  (`MIN_MULTI_SOURCE_RING_M`), damit planlose und verspätete Live-Positionen derselben
+  Fahrt gemeinsam im Snapshot landen; nach der Dedup wird auf den ursprünglichen
+  Viewport-Ring zugeschnitten. Fahrzeuge derselben Quelle werden weder über die Fahrtdaten noch über die
   Positionsnähe zusammengelegt (mehrere Busse einer Linie können gleichzeitig starten).
   Fallback ist Linie + 75 m Positionsabstand zwischen verschiedenen Quellen für Fahrzeuge ohne
   diese Felder. In Heidelberg lieferten BW und RMV dieselben Busse auf Linie 721 (8,9 m), 722
@@ -369,7 +379,7 @@ deshalb deaktiviert. Der Client persistiert `{until: epoch_ms}` unter
 `busradar_train_state_v1`; nach einem Reload sendet er die Restlaufzeit an
 `POST /api/stream/trains` (`remaining`, serverseitig auf 30 min geklemmt) und setzt Countdown/Marker
 fort, statt einen neuen Slot zu starten. Die Fahrtliste labelt interne
-HAFAS-Werte als Zugnummer, Fahrzeugumlauf und Kursabschnitt.
+HAFAS-Werte als Zugnummer und Fahrzeugumlauf.
 
 ### Verspätungs-Farbcodierung (`getDelayClass` in `state.js`)
 

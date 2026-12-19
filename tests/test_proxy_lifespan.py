@@ -260,7 +260,7 @@ def _stub_background(monkeypatch):
 
     monkeypatch.setattr(proxy, "tick_calibrator", never)
     monkeypatch.setattr(proxy, "sse_push_loop", never)
-    monkeypatch.setattr(proxy, "schedule_daily_rebuild_wrapper", never)
+    monkeypatch.setattr(proxy, "schedule_weekly_rebuild_wrapper", never)
 
     async def quick_build(app):
         app.state.stops_data = {"stops": [], "count": 0}
@@ -407,7 +407,7 @@ class TestLifespan:
             except asyncio.CancelledError:
                 raise RuntimeError("shutdown bug") from None
 
-        monkeypatch.setattr(proxy, "schedule_daily_rebuild_wrapper", raiser)
+        monkeypatch.setattr(proxy, "schedule_weekly_rebuild_wrapper", raiser)
 
         async with proxy.app.router.lifespan_context(proxy.app):
             # Yield so the raiser task reaches its `await asyncio.sleep`; only a
@@ -456,10 +456,10 @@ class TestBuildStopsOnStartup:
         assert app.state.stops_rebuilding is False
 
 
-# === schedule_daily_rebuild_wrapper (315-343) ===
+# === schedule_weekly_rebuild_wrapper (315-343) ===
 
 
-class TestScheduleDailyRebuild:
+class TestScheduleWeeklyRebuild:
     async def _run_one_iteration(self, monkeypatch, build_fn, now_hour):
         """Drive exactly one loop iteration: fake sleep returns once, then
         raises CancelledError to break the while True."""
@@ -470,7 +470,7 @@ class TestScheduleDailyRebuild:
         class FakeDateTime(dt.datetime):
             @classmethod
             def now(cls, tz=None):  # noqa: ARG003  # match datetime.now signature
-                return cls(2026, 7, 29, now_hour, 0, 0)
+                return cls(2026, 7, 26, now_hour, 0, 0)
 
         monkeypatch.setattr(dt, "datetime", FakeDateTime)
 
@@ -488,7 +488,7 @@ class TestScheduleDailyRebuild:
                 pass
 
         app = _App()
-        task = asyncio.create_task(proxy.schedule_daily_rebuild_wrapper(app))
+        task = asyncio.create_task(proxy.schedule_weekly_rebuild_wrapper(app))
         with pytest.raises(asyncio.CancelledError):
             await task
         return app
@@ -498,7 +498,7 @@ class TestScheduleDailyRebuild:
         async def fake_build():
             return {"stops": [1], "count": 1}
 
-        # now_hour=1 (<3) → next_run today, now < next_run → no +1 day (325 False)
+        # Sunday now_hour=1 (<3) → next_run today, no +7-day roll
         app = await self._run_one_iteration(monkeypatch, fake_build, now_hour=1)
         assert app.state.stops_data == {"stops": [1], "count": 1}
         assert app.state.stops_rebuilding is False
@@ -508,14 +508,14 @@ class TestScheduleDailyRebuild:
         async def fake_build():
             return {"stops": [], "count": 0}
 
-        # now_hour=5 (>=3) → now >= next_run → +1 day (325-326 True)
+        # Sunday now_hour=5 (>=3) → next_run rolls +7 days
         app = await self._run_one_iteration(monkeypatch, fake_build, now_hour=5)
         assert app.state.stops_rebuilding is False
 
     @pytest.mark.asyncio
     async def test_build_failure_resets_flag(self, monkeypatch):
         async def boom():
-            raise RuntimeError("daily build failed")
+            raise RuntimeError("weekly build failed")
 
         app = await self._run_one_iteration(monkeypatch, boom, now_hour=1)
         assert app.state.stops_rebuilding is False

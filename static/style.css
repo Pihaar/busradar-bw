@@ -969,6 +969,16 @@ html, body {
   white-space: nowrap;
 }
 
+.stop-platform {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.stop-platform--changed {
+  color: var(--color-delayed);
+}
+
 .stop-times {
   display: flex;
   flex-wrap: wrap;

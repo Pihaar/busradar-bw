@@ -60,11 +60,19 @@ const REGEX_VERSION = /^[A-Za-z0-9._+-]{1,64}$/;
 // `subscribe` event payload — mismatch means the deployed app and the
 // running tab are incompatible and the user must reload.
 const SSE_PROTOCOL_VERSION = '1';
+// How long a client-requested SSE pull waits for fresh vehicles data before
+// falling back to a full EventSource reconnect (covers zombie sockets).
+const PULL_WATCHDOG_MS = 5000;
+// A vehicles frame whose server clock lags more than this behind our
+// extrapolated server time was generated before a tab suspension and is stale.
+const PAYLOAD_STALE_LAG_MIN = 0.5;
 
 let _es = null;
 let _reconnectAttempt = 0;
 let _reconnectTimer = null;
 let _viewportTimer = null;
+let _pullWatchdogTimer = null;
+let _hiddenAt = 0;
 
 function _formatConnectedCount(n) {
   // Exact count for ≤99 (user preference: precise users beat coarse buckets),
@@ -166,6 +174,7 @@ export function _resendActiveSelection() {
 }
 
 export function startStream() {
+  _clearPullWatchdog();
   if (_es) {
     try {
       _es.close();
@@ -371,6 +380,8 @@ export function _suspendStream() {
   }
   clearTimeout(_reconnectTimer);
   clearTimeout(_viewportTimer);
+  _clearPullWatchdog();
+  _hiddenAt = 0;
   _reconnectAttempt = 0;
   _lastForceReconnectAt = 0;
   // Null lastUpdate so the 1s stale-ticker and a trailing visibilitychange
@@ -386,6 +397,7 @@ export function _suspendStream() {
 export function _resumeStream() {
   // pagehide→_suspendStream usually reset these already; kept defensively.
   _reconnectAttempt = 0;
+  _hiddenAt = 0;
   clearTimeout(_reconnectTimer);
   // Re-arm the version banner: the JS heap survives a bf-restore, so a later
   // deploy must still be able to prompt. _appVersion is intentionally NOT
@@ -406,7 +418,17 @@ window.addEventListener('pageshow', function (e) {
 });
 
 document.addEventListener('visibilitychange', function () {
-  if (document.visibilityState !== 'visible' || !state.map) return;
+  if (document.visibilityState === 'hidden') {
+    _hiddenAt = Date.now();
+    // A pull watchdog armed before the page was hidden must not reconnect
+    // while suspended; the visible transition starts a fresh recovery.
+    _clearPullWatchdog();
+    return;
+  }
+  if (document.visibilityState !== 'visible') return;
+  const hiddenFor = _hiddenAt ? Date.now() - _hiddenAt : 0;
+  _hiddenAt = 0;
+  if (!state.map) return;
   // Resume location tracking on every visible transition, regardless of which
   // SSE branch below runs (incl. the hidden-not-frozen case where the stream
   // stayed open and we return early). startLocationWatch is idempotent — it
@@ -421,15 +443,18 @@ document.addEventListener('visibilitychange', function () {
   //       never on a dead connection. The user then sees stale buses
   //       and has to pan the map to "fix" it — that pan-triggered
   //       viewport POST 401s and our recovery path kicks in. We catch
-  //       it here instead by checking how stale lastUpdate is.
+  //       it here instead by requesting a targeted pull before falling
+  //       back to a full reconnect if fresh data still does not arrive.
   if (!_es || _es.readyState === 2) {
     _reconnectAttempt = 0;
     clearTimeout(_reconnectTimer);
     startStream();
     return;
   }
-  if (state.lastUpdate && Date.now() - state.lastUpdate > _staleThresholdMs()) {
-    _forceReconnect('stale-on-visible');
+  const staleByTime = state.lastUpdate && Date.now() - state.lastUpdate > _staleThresholdMs();
+  if (hiddenFor > _staleThresholdMs() || staleByTime) {
+    if (_es.readyState === 1) _beginPull('stale-on-visible');
+    else _forceReconnect('stale-on-visible');
   }
 });
 
@@ -444,6 +469,7 @@ function _forceReconnect(reason) {
   const now = Date.now();
   if (now - _lastForceReconnectAt < FORCE_RECONNECT_COOLDOWN_MS) return;
   _lastForceReconnectAt = now;
+  _clearPullWatchdog();
   // Every caller (1s ticker, visibilitychange) guards on `_es` being truthy
   // before reaching here, so the else is defensive-only and cannot be hit.
   /* v8 ignore next 5 -- unreachable: all callers guarantee _es is set */
@@ -456,6 +482,35 @@ function _forceReconnect(reason) {
   _reconnectAttempt = 0;
   clearTimeout(_reconnectTimer);
   startStream();
+}
+
+function _clearPullWatchdog() {
+  clearTimeout(_pullWatchdogTimer);
+  _pullWatchdogTimer = null;
+}
+
+// Ask the server's SSE loop to fetch and emit fresh data for this subscriber's
+// current viewport, then arm a watchdog: if no fresh vehicles frame arrives in
+// time (e.g. the EventSource socket is a mobile zombie), fall back to a full
+// reconnect. The server uses poke(sub), so only this subscriber wakes.
+function _beginPull(reason) {
+  if (_pullWatchdogTimer) return;
+  _sselog('pull', { reason: reason });
+  if (window.__busradarVerbose) debugLog('sse pull requested', { reason: reason });
+  _pullWatchdogTimer = setTimeout(function () {
+    _pullWatchdogTimer = null;
+    _forceReconnect('pull-timeout');
+  }, PULL_WATCHDOG_MS);
+  trackedFetch(CONFIG.apiBase + '/stream/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+    credentials: 'same-origin',
+  })
+    .then(function (resp) {
+      _recoverIfBrokenSession(resp);
+    })
+    .catch(function () {});
 }
 
 // 1s status ticker — independent of network. Same behaviour as before.
@@ -501,8 +556,10 @@ window.addEventListener('online', function () {
     // Without this clear, the showPersistentError set on `offline` leaves
     // _errorUntil=Infinity, and updateStatus wedges into early-return on
     // every tick (status.js has a matching safety net for the proxy-stall
-    // case where this `online` event never fires).
+    // case where this `online` event never fires). Pull immediately so the
+    // map does not stay stale until the next push tick.
     clearPersistentError();
+    _beginPull('online');
   }
 });
 
@@ -559,7 +616,7 @@ setInterval(function () {
         getServerTimeStr(),
       );
   }
-  // Stale-stream guard. lastUpdate is bumped by every vehicles event;
+  // Stale-stream guard. lastUpdate is bumped by every fresh vehicles event;
   // when it ages past STALE_THRESHOLD_MS we transition the dot to
   // --offline and let the next event clear it. Also reacts to the
   // navigator.onLine flag for instant offline feedback (test scaffold +
@@ -577,14 +634,19 @@ setInterval(function () {
     }
   }
   // Active recovery for the mobile-zombie case: the socket still claims
-  // OPEN but no vehicles have arrived for more than a HAFAS tick worth
-  // of wall-clock. Reconnect to find out — if HAFAS is genuinely down
-  // the new connection 5xxs and the indicator stays red, if the local
-  // socket was dead the new connection works and the dot turns green
-  // on the next tick. The cooldown stops a confused detection from
-  // re-tearing-down a healthy stream every second.
-  if (staleByTime && _es && _es.readyState === 1 && !offlineByNavigator) {
-    _forceReconnect('stale-timer');
+  // OPEN but no fresh vehicles have arrived for more than a HAFAS tick
+  // worth of wall-clock. Request a targeted pull first; its watchdog falls
+  // back to a full reconnect if fresh data still does not arrive (zombie
+  // socket). The reconnect cooldown stops repeated teardowns while the
+  // watchdog stays bounded to one pull at a time.
+  if (
+    staleByTime &&
+    _es &&
+    _es.readyState === 1 &&
+    !offlineByNavigator &&
+    document.visibilityState === 'visible'
+  ) {
+    _beginPull('stale-timer');
   }
 }, 1000);
 
@@ -1064,6 +1126,7 @@ export function busradarDump() {
       consecutiveErrors: state.consecutiveErrors || 0,
       lastUpdateAgeMs: state.lastUpdate ? Date.now() - state.lastUpdate : null,
       connectedClients: state._lastConnectedClients != null ? state._lastConnectedClients : null,
+      pullPending: !!_pullWatchdogTimer,
     },
     sseLog: (state._sseLog || []).slice(-120),
     // Server clock vs local clock. The midnight delay bugs turned on time; skew
@@ -1397,6 +1460,13 @@ function _handleTrainsPayload(data) {
   }
 }
 
+function _dateDayNumber(ymd) {
+  const y = parseInt(ymd.slice(0, 4), 10);
+  const m = parseInt(ymd.slice(4, 6), 10);
+  const d = parseInt(ymd.slice(6, 8), 10);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
+
 // === Vehicle-payload handler ===
 // Receives `vehicles` SSE events. Updates markers, status, follow-bus pan,
 // and triggers URL-restore on first delivery. Detail-panel updates flow
@@ -1424,6 +1494,18 @@ function _handleVehiclesPayload(data) {
         state.serverTimeMin != null
           ? state.serverTimeMin + (Date.now() - state.serverTimeStamp) / 60000
           : -1;
+      if (oldDisplayMin >= 0) {
+        let lagMin = oldDisplayMin - newMin;
+        if (state.serverDate && data.serverDate) {
+          lagMin -= (_dateDayNumber(data.serverDate) - _dateDayNumber(state.serverDate)) * 1440;
+        } else if (lagMin > 720) {
+          lagMin -= 1440;
+        }
+        if (lagMin > PAYLOAD_STALE_LAG_MIN) {
+          _sselog('vehicles-stale', { lagMin: Math.round(lagMin) });
+          return;
+        }
+      }
       if (newMin >= oldDisplayMin - 0.05 || oldDisplayMin < 0) {
         state.serverTimeMin = newMin;
         state.serverTimeStamp = Date.now();
@@ -1433,6 +1515,7 @@ function _handleVehiclesPayload(data) {
       }
     }
   }
+  _clearPullWatchdog();
 
   // `appVersion` is still carried on vehicle frames (for tabs that joined
   // mid-deploy and missed the `subscribe` event).

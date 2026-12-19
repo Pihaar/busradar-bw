@@ -281,6 +281,114 @@ describe('ui.renderJourneyStops', () => {
     expect(state._currentStopL[1].isChanged).toBe(true);
   });
 
+  it('keeps a realtime-only replacement pair as a normal stop without changed status', () => {
+    const data = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590) },
+          { locX: 1, aTimeS: hhmmss(610), dTimeS: hhmmss(610), dCncl: true, aCncl: true },
+          {
+            locX: 1,
+            aTimeS: hhmmss(610),
+            aTimeR: hhmmss(620),
+            dTimeS: hhmmss(610),
+            dTimeR: hhmmss(620),
+            isAdd: true,
+          },
+        ],
+      },
+      common: { locL: [{ name: 'A' }, { name: 'B' }] },
+    };
+    ui.renderJourneyStops(data);
+    const rows = ui.stopList.querySelectorAll('.stop-item');
+    expect(rows).toHaveLength(2);
+    expect(rows[1].classList.contains('stop-item--changed')).toBe(false);
+    expect(rows[1].classList.contains('stop-item--cancelled')).toBe(false);
+    expect(rows[1].classList.contains('stop-item--additional')).toBe(false);
+    expect(rows[1].querySelector('.stop-status')).toBeNull();
+    expect(ui.stopList.parentNode.querySelector('.journey-msg-container')).toBeNull();
+    expect(state._currentStopL[1].isChanged).toBeUndefined();
+    expect(state._currentStopL[1].isReplacement).toBe(true);
+  });
+
+  it('shows the platform transition and changed status for a platform-change pair', () => {
+    const data = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590) },
+          { locX: 1, dTimeS: hhmmss(610), aPlatfS: '2', dPlatfS: '2', dCncl: true },
+          {
+            locX: 1,
+            dTimeS: hhmmss(610),
+            aPlatfR: '3',
+            dPlatfR: '3',
+            isAdd: true,
+          },
+        ],
+      },
+      common: { locL: [{ name: 'A' }, { name: 'B' }] },
+    };
+    ui.renderJourneyStops(data);
+    const rows = ui.stopList.querySelectorAll('.stop-item');
+    expect(rows).toHaveLength(2);
+    expect(rows[1].classList.contains('stop-item--changed')).toBe(true);
+    expect(rows[1].querySelector('.stop-status--changed').textContent).toBe('Halt geändert');
+    const plat = rows[1].querySelector('.stop-platform');
+    expect(plat.textContent).toBe('Gleis 2 → 3');
+    expect(plat.classList.contains('stop-platform--changed')).toBe(true);
+    const banner = ui.stopList.parentNode.querySelector('.journey-msg-container');
+    expect(banner.textContent).toContain('Halt geändert: B');
+  });
+
+  it('renders rail and bus platform labels and scheduled-vs-actual transitions', () => {
+    const rail = {
+      journey: {
+        prodX: 0,
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590), dPlatfS: '8', dPlatfR: '8' },
+          { locX: 1, dTimeS: hhmmss(610), aPlatfS: '2', aPlatfR: '3', dPlatfS: '2', dPlatfR: '3' },
+          { locX: 2, dTimeS: hhmmss(620), dPlatfS: '4', dPlatfR: '5' },
+          { locX: 3, dTimeS: hhmmss(630), aPlatfS: '1', dPlatfS: '2' },
+          { locX: 4, dTimeS: hhmmss(640) },
+        ],
+      },
+      common: {
+        prodL: [{ cls: 16, prodCtx: { catOutL: 'S-Bahn' } }],
+        locL: [{ name: 'A' }, { name: 'B' }, { name: 'C' }, { name: 'D' }, { name: 'E' }],
+      },
+    };
+    ui.renderJourneyStops(rail);
+    let rows = ui.stopList.querySelectorAll('.stop-item');
+    let plats = [...ui.stopList.querySelectorAll('.stop-platform')].map((el) => el.textContent);
+    expect(plats).toEqual(['Gleis 8', 'Gleis 2 → 3', 'Gleis 4 → 5', 'Gleis 1 / 2']);
+    expect(rows[1].classList.contains('stop-item--changed')).toBe(true);
+    expect(rows[1].querySelector('.stop-status--changed').textContent).toBe('Halt geändert');
+    expect(rows[2].classList.contains('stop-item--changed')).toBe(true);
+    const banner = ui.stopList.parentNode.querySelector('.journey-msg-container');
+    expect(banner.textContent).toContain('Halt geändert: B, C');
+    const bus = {
+      journey: {
+        prodX: 0,
+        stopL: [{ locX: 0, dTimeS: hhmmss(590), dPlatfS: '1' }],
+      },
+      common: { prodL: [{ cls: 32 }], locL: [{ name: 'Bus stop' }] },
+    };
+    ui.renderJourneyStops(bus);
+    expect(ui.stopList.querySelector('.stop-platform').textContent).toBe('Steig 1');
+    const rmvBus = {
+      journey: {
+        prodX: 0,
+        stopL: [{ locX: 0, dTimeS: hhmmss(590), aPltfS: { type: 'PL', txt: 'E' } }],
+      },
+      common: {
+        prodL: [{ cls: 128, prodCtx: { catOutL: 'Bus' } }],
+        locL: [{ name: 'Bus stop' }],
+      },
+    };
+    ui.renderJourneyStops(rmvBus);
+    expect(ui.stopList.querySelector('.stop-platform').textContent).toBe('Steig E');
+  });
+
   it('keeps genuine additional and cancelled rows when unpaired', () => {
     const data = {
       journey: {
@@ -320,6 +428,58 @@ describe('ui.renderJourneyStops', () => {
     ui.updateJourneyStopDelays(updated);
     expect(renderSpy).not.toHaveBeenCalled();
     expect(ui.stopList.querySelectorAll('.stop-item')).toHaveLength(2);
+  });
+
+  it('suppresses HAFAS generic partial-cancellation message when all cancellations are replaced', () => {
+    const data = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590) },
+          { locX: 1, dTimeS: hhmmss(610), dCncl: true, aCncl: true },
+          { locX: 1, dTimeS: hhmmss(611), isAdd: true },
+        ],
+        msgL: [{ type: 'REM', remX: 0 }],
+      },
+      common: {
+        locL: [{ name: 'A' }, { name: 'B' }],
+        remL: [
+          {
+            code: 'text.realtime.journey.partially.cancelled.unspecified',
+            txtN: 'Ausfall von Zwischenhalten',
+          },
+        ],
+      },
+    };
+    ui.renderJourneyStops(data);
+    const banners = [...ui.stopList.parentNode.querySelectorAll('.journey-msg-banner')].map(
+      (el) => el.textContent,
+    );
+    expect(banners).toEqual(['Halt geändert: B']);
+  });
+
+  it('keeps HAFAS partial-cancellation message when a stop is really omitted', () => {
+    const data = {
+      journey: {
+        stopL: [
+          { locX: 0, dTimeS: hhmmss(590) },
+          { locX: 1, dTimeS: hhmmss(610), dCncl: true },
+        ],
+        msgL: [{ type: 'REM', remX: 0 }],
+      },
+      common: {
+        locL: [{ name: 'A' }, { name: 'B' }],
+        remL: [
+          {
+            code: 'text.realtime.journey.partially.cancelled.unspecified',
+            txtN: 'Ausfall von Zwischenhalten',
+          },
+        ],
+      },
+    };
+    ui.renderJourneyStops(data);
+    const banner = ui.stopList.parentNode.querySelector('.journey-msg-container');
+    expect(banner.textContent).toContain('Ausfall von Zwischenhalten');
+    expect(banner.textContent).toContain('Halt entfällt: B');
   });
 
   it('names a truly omitted stop when no added replacement exists', () => {

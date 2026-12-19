@@ -409,15 +409,32 @@ export function stopsAreDuplicates(a, b) {
 // codes stays here as a fast-path fallback for legacy categories we
 // already know about — `Set` for O(1) lookup so the list can grow with
 // future HAFAS rotations without slowing the per-message check.
-var HAFAS_IGNORE_CODES = new Set(['ae', 'au', 'az', 'ai', 'ac', 'ib', 'ic', 'ad', 'ii', 'ij']);
-// HAFAS type "I" is internal metadata, not a disruption message. These three
+var HAFAS_IGNORE_CODES = new Set([
+  'ae',
+  'au',
+  'az',
+  'ai',
+  'ac',
+  'ib',
+  'ic',
+  'ad',
+  'ii',
+  'ij',
+  // Internal course-section metadata ("0;0;0;0;0;0 (start - end)"); no user-facing information.
+  'ka',
+]);
+// HAFAS type "I" is internal metadata, not a disruption message. These two
 // codes carry data worth showing to the user; prefixing them with their
 // meaning keeps the raw value out of the banner as an unexplained number.
 var HAFAS_INTERNAL_LABELS = {
   rt: 'hafas_train_number',
   fd: 'hafas_vehicle_run',
-  ka: 'hafas_course_section',
 };
+// Generic journey message HAFAS attaches to any partially cancelled journey,
+// including one where every cancelled stop has an added replacement at the
+// same station. The UI keeps it only when a stop is actually omitted.
+export var HAFAS_PARTIAL_CANCELLATION_CODE =
+  'text.realtime.journey.partially.cancelled.unspecified';
 var HAFAS_IGNORE_TEXT_PATTERNS = [
   /^Fahrtart\s/i, // Internal classification codes (L, X, LS, LM, …)
   /\bin\s*mm\b/i, // Vehicle dimensions in millimetres
@@ -449,9 +466,10 @@ export function extractHafasMessages(common, msgL, stopL) {
     if (msg.type !== 'REM' && msg.type !== 'HIM') continue;
     var rem = msg.type === 'REM' ? remL[msg.remX] : null;
     var text = '';
+    var code = '';
     if (msg.type === 'REM' && rem) {
       if (!rem.txtN) continue;
-      var code = (rem.code || '').trim().toLowerCase();
+      code = (rem.code || '').trim().toLowerCase();
       if (HAFAS_IGNORE_CODES.has(code)) continue;
       // Intentionally matches C0/C1 control chars to strip them from untrusted HAFAS text.
       text = String(rem.txtN)
@@ -497,34 +515,148 @@ export function extractHafasMessages(common, msgL, stopL) {
       if (!seen[stopKey]) {
         seen[stopKey] = true;
         if (!perStopByLocX[startIdx]) perStopByLocX[startIdx] = [];
-        perStopByLocX[startIdx].push({ text: text });
+        perStopByLocX[startIdx].push({ text: text, code: code });
       }
     } else {
       if (seen['j:' + key]) continue;
       seen['j:' + key] = true;
-      journeyLevel.push({ text: text });
+      journeyLevel.push({ text: text, code: code });
     }
   }
   return { journeyLevel: journeyLevel, perStopByLocX: perStopByLocX };
 }
 
 function _stopLocName(locL, stop) {
-  if (!stop) return '';
   var loc = stop.locX != null && stop.locX >= 0 && stop.locX < locL.length ? locL[stop.locX] : null;
   return loc && loc.name ? String(loc.name).trim() : '';
 }
 
 // Names of stops HAFAS marks as cancelled or added, deduplicated in journey
 // order. HAFAS models a changed stop as a cancelled scheduled stop plus an
-// added replacement, so the same name can appear in both lists.
+// added replacement, so the same name can appear in both lists. A paired
+// replacement only counts as changed when the scheduled time or platform
+// differs; a realtime-only replacement leaves it a normal stop.
+function _rawPlatform(value) {
+  if (value == null) return '';
+  if (typeof value === 'object') return String(value.txt || '').trim();
+  return String(value).trim();
+}
+
+// HAFAS rail stops use `aPlatfS`/`dPlatfR`; bus stops use the shorter
+// `aPltfS`/`dPltfR` (often an object with the platform in `txt`).
+function _platformValue(stop, side, kind) {
+  var raw = stop[side + 'Platf' + kind];
+  if (raw == null) raw = stop[side + 'Pltf' + kind];
+  return _rawPlatform(raw);
+}
+
+export function stopPlatforms(stop) {
+  var arrS = _platformValue(stop, 'a', 'S');
+  var arrR = _platformValue(stop, 'a', 'R');
+  var depS = _platformValue(stop, 'd', 'S');
+  var depR = _platformValue(stop, 'd', 'R');
+  return {
+    arrival: arrR || arrS,
+    departure: depR || depS,
+    arrivalScheduled: arrS,
+    arrivalRealtime: arrR,
+    departureScheduled: depS,
+    departureRealtime: depR,
+  };
+}
+
+function _stopPlatform(stop, side) {
+  var p = stopPlatforms(stop);
+  return side === 'a' ? p.arrival : p.departure;
+}
+
+function _normalStopPlatformChange(stop) {
+  var p = stopPlatforms(stop);
+  if (p.arrivalRealtime && p.arrivalScheduled && p.arrivalRealtime !== p.arrivalScheduled) {
+    return { from: p.arrivalScheduled, to: p.arrivalRealtime };
+  }
+  if (p.departureRealtime && p.departureScheduled && p.departureRealtime !== p.departureScheduled) {
+    return { from: p.departureScheduled, to: p.departureRealtime };
+  }
+  return null;
+}
+
+function _planTimeChanged(oldTime, newTime) {
+  return !!oldTime && !!newTime && String(oldTime) !== String(newTime);
+}
+
+function _replacementPlatformChange(can, add) {
+  var arrOld = _stopPlatform(can, 'a');
+  var arrNew = _stopPlatform(add, 'a');
+  if (arrOld && arrNew && arrOld !== arrNew) {
+    return { from: arrOld, to: arrNew };
+  }
+  var depOld = _stopPlatform(can, 'd');
+  var depNew = _stopPlatform(add, 'd');
+  if (depOld && depNew && depOld !== depNew) {
+    return { from: depOld, to: depNew };
+  }
+  return null;
+}
+
+function _classifyReplacement(can, add) {
+  var platform = _replacementPlatformChange(can, add);
+  var timeChanged =
+    _planTimeChanged(can.aTimeS, add.aTimeS) || _planTimeChanged(can.dTimeS, add.dTimeS);
+  return {
+    changed: !!platform || timeChanged,
+    platformFrom: platform ? platform.from : '',
+    platformTo: platform ? platform.to : '',
+  };
+}
+
+function _pairStopChanges(locL, stops) {
+  var cancelled = [];
+  var added = [];
+  stops.forEach(function (stop, idx) {
+    if (!stop) return;
+    var name = _stopLocName(locL, stop);
+    if (!name) return;
+    if (stop.isAdd) {
+      added.push({ idx: idx, name: name, stop: stop });
+    } else if (stop.dCncl || stop.aCncl || stop.isCncl) {
+      cancelled.push({ idx: idx, name: name, stop: stop });
+    }
+  });
+  var usedAdded = Object.create(null);
+  var pairs = [];
+  cancelled.forEach(function (can) {
+    var best = null;
+    var bestDist = Infinity;
+    added.forEach(function (add) {
+      if (usedAdded[add.idx] || add.name !== can.name) return;
+      var dist = Math.abs(add.idx - can.idx);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = add;
+      }
+    });
+    if (best) {
+      usedAdded[best.idx] = true;
+      pairs.push({ can: can, add: best });
+    }
+  });
+  return pairs;
+}
+
 export function summarizeStopChanges(common, stopL) {
   var locL = (common && common.locL) || [];
+  var stops = stopL || [];
   var cancelled = [];
   var additional = [];
   var replaced = [];
+  var changed = [];
   var seenCancelled = Object.create(null);
   var seenAdditional = Object.create(null);
-  (stopL || []).forEach(function (stop) {
+  var seenReplaced = Object.create(null);
+  var seenChanged = Object.create(null);
+  stops.forEach(function (stop) {
+    if (!stop) return;
     var name = _stopLocName(locL, stop);
     if (!name) return;
     if ((stop.dCncl || stop.aCncl || stop.isCncl) && !seenCancelled[name]) {
@@ -536,62 +668,74 @@ export function summarizeStopChanges(common, stopL) {
       additional.push(name);
     }
   });
-  var additionalSet = Object.create(null);
-  additional.forEach(function (name) {
-    additionalSet[name] = true;
+  _pairStopChanges(locL, stops).forEach(function (pair) {
+    var name = pair.can.name;
+    if (!seenReplaced[name]) {
+      seenReplaced[name] = true;
+      replaced.push(name);
+    }
+    if (_classifyReplacement(pair.can.stop, pair.add.stop).changed && !seenChanged[name]) {
+      seenChanged[name] = true;
+      changed.push(name);
+    }
   });
-  cancelled.forEach(function (name) {
-    if (additionalSet[name]) replaced.push(name);
+  stops.forEach(function (stop) {
+    if (!stop || stop.isAdd || stop.dCncl || stop.aCncl || stop.isCncl) return;
+    var name = _stopLocName(locL, stop);
+    if (!name || seenChanged[name]) return;
+    if (_normalStopPlatformChange(stop)) {
+      seenChanged[name] = true;
+      changed.push(name);
+    }
   });
-  return { cancelled: cancelled, additional: additional, replaced: replaced };
+  return { cancelled: cancelled, additional: additional, replaced: replaced, changed: changed };
 }
 
 // Collapse HAFAS's cancelled-original + added-replacement stop pair into one
-// changed stop row. Unpaired cancellations and additions keep their own status.
+// row. The original is hidden; the replacement is marked changed only for a
+// platform or scheduled-time difference. Real-time-only replacements stay
+// plain stops. Unpaired cancellations and additions keep their own status.
 export function collapseReplacementStops(common, stopL) {
   var locL = (common && common.locL) || [];
   var stops = stopL || [];
-  var cancelled = [];
-  var added = [];
-  stops.forEach(function (stop, idx) {
-    var name = _stopLocName(locL, stop);
-    if (!name) return;
-    if (stop.isAdd) {
-      added.push({ idx: idx, name: name });
-    } else if (stop.dCncl || stop.aCncl || stop.isCncl) {
-      cancelled.push({ idx: idx, name: name });
-    }
-  });
-  var usedAdded = Object.create(null);
   var hide = Object.create(null);
-  var changed = Object.create(null);
-  cancelled.forEach(function (can) {
-    var best = -1;
-    var bestDist = Infinity;
-    added.forEach(function (add) {
-      if (usedAdded[add.idx] || add.name !== can.name) return;
-      var dist = Math.abs(add.idx - can.idx);
-      if (dist < bestDist) {
-        bestDist = dist;
-        best = add.idx;
-      }
-    });
-    if (best >= 0) {
-      usedAdded[best] = true;
-      hide[can.idx] = true;
-      changed[best] = true;
-    }
+  var replacementInfo = Object.create(null);
+  _pairStopChanges(locL, stops).forEach(function (pair) {
+    hide[pair.can.idx] = true;
+    replacementInfo[pair.add.idx] = _classifyReplacement(pair.can.stop, pair.add.stop);
   });
   var out = [];
   stops.forEach(function (stop, idx) {
     if (hide[idx]) return;
-    if (changed[idx]) {
+    var info = replacementInfo[idx];
+    if (info) {
       var copy = {};
       Object.keys(stop).forEach(function (key) {
         copy[key] = stop[key];
       });
-      copy.isChanged = true;
+      copy.isReplacement = true;
+      if (info.changed) {
+        copy.isChanged = true;
+        if (info.platformFrom) {
+          copy.platformFrom = info.platformFrom;
+          copy.platformTo = info.platformTo;
+        }
+      }
       out.push(copy);
+    } else if (stop && !stop.isAdd && !stop.dCncl && !stop.aCncl && !stop.isCncl) {
+      var normal = _normalStopPlatformChange(stop);
+      if (normal) {
+        var normalCopy = {};
+        Object.keys(stop).forEach(function (key) {
+          normalCopy[key] = stop[key];
+        });
+        normalCopy.isChanged = true;
+        normalCopy.platformFrom = normal.from;
+        normalCopy.platformTo = normal.to;
+        out.push(normalCopy);
+      } else {
+        out.push(stop);
+      }
     } else {
       out.push(stop);
     }

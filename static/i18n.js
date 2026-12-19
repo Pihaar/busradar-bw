@@ -59,9 +59,6 @@
   de.hafas_vehicle_run = 'Fahrzeugumlauf';
   en.hafas_vehicle_run = 'Vehicle circulation';
 
-  de.hafas_course_section = 'Kursabschnitt';
-  en.hafas_course_section = 'Course section';
-
   // === SEARCH ===
   de.search_placeholder = 'Haltestelle oder Linie…';
   en.search_placeholder = 'Stop or line…';
@@ -187,17 +184,17 @@
   en.filter_all = 'All';
 
   // === ACTIONS ===
-  de.btn_follow = 'Bus folgen';
-  en.btn_follow = 'Follow bus';
+  de.btn_follow = 'Fahrzeug folgen';
+  en.btn_follow = 'Follow vehicle';
 
   de.btn_fitroute = 'Route zeigen';
   en.btn_fitroute = 'Show route';
 
-  de.follow_active = 'Bus-Verfolgung aktiv';
-  en.follow_active = 'Bus tracking active';
+  de.follow_active = 'Fahrzeug-Verfolgung aktiv';
+  en.follow_active = 'Vehicle tracking active';
 
-  de.follow_inactive = 'Bus-Verfolgung beendet';
-  en.follow_inactive = 'Bus tracking ended';
+  de.follow_inactive = 'Fahrzeug-Verfolgung beendet';
+  en.follow_inactive = 'Vehicle tracking ended';
 
   // === CONTROLS ===
   de.gps_center = 'Standort zentrieren';

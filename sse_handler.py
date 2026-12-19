@@ -198,6 +198,10 @@ def _format_keepalive() -> str:
 
 
 _DEDUP_DISTANCE_M = 75.0
+# Multi-source fetches use at least this query ring so positions of the same
+# trip from different sources (e.g. schedule-only vs delayed live GPS) still
+# land in the same snapshot and can be deduplicated regardless of viewport.
+MIN_MULTI_SOURCE_RING_M = 15_000
 
 
 def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -395,6 +399,27 @@ def _dedup_vehicles(vehicles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _filter_vehicles_to_ring(
+    vehicles: list[dict[str, Any]], cx: int, cy: int, max_dist: int
+) -> list[dict[str, Any]]:
+    """Keep vehicles within the pre-widening viewport ring. Vehicles without
+    usable coordinates are kept rather than silently dropped."""
+    lat0 = cy / 1_000_000
+    lon0 = cx / 1_000_000
+    kept: list[dict[str, Any]] = []
+    for vehicle in vehicles:
+        lat = vehicle.get("lat")
+        lon = vehicle.get("lon")
+        if (
+            isinstance(lat, (int, float))
+            and isinstance(lon, (int, float))
+            and _distance_m(lat0, lon0, lat, lon) > max_dist
+        ):
+            continue
+        kept.append(vehicle)
+    return kept
+
+
 def _vehicle_payload(vehicles: list[dict[str, Any]]) -> dict[str, Any]:
     # Single clock read, pinned to the schedule's timezone: serverTime and
     # serverDate must carry the same instant (no midnight race), and the date
@@ -538,6 +563,7 @@ async def _fetch_vehicles_for_viewport(
     _flatten_vehicles = _proxy._flatten_vehicles
 
     cx, cy, max_dist = _viewport_ring(viewport)
+    view_ring_m = max_dist
     posMode = posMode if posMode in ("CALC", "REPORT_ONLY") else "CALC"
 
     configured = busradar_config.hafas_sources()
@@ -560,6 +586,8 @@ async def _fetch_vehicles_for_viewport(
         return {"error": "not_configured"} if not configured else _vehicle_payload([])
     source_ids = tuple(busradar_config.source_key(src) for src in sources)
     multi_source = len(configured) > 1
+    if len(sources) > 1:
+        max_dist = max(max_dist, MIN_MULTI_SOURCE_RING_M)
     key: tuple[Any, ...] = ("sse", fanout.quantize_bbox(viewport), posMode)
     # Provider filtering and multi-source fetches get their own cache slot.
     # Legacy single-source calls keep the three-part key (and its tests).
@@ -621,7 +649,13 @@ async def _fetch_vehicles_for_viewport(
             if errors and len(errors) == len(fetched):
                 out = {"error": errors[0]}
             else:
-                out = _vehicle_payload(_dedup_vehicles(vehicles))
+                deduped = _dedup_vehicles(vehicles)
+                # Trim AFTER dedup: a plan-only copy inside the viewport must
+                # not survive when the live duplicate outside the old ring was
+                # what won the dedup.
+                if max_dist > view_ring_m:
+                    deduped = _filter_vehicles_to_ring(deduped, cx, cy, view_ring_m)
+                out = _vehicle_payload(deduped)
         else:
             source = sources[0]
             request = _geopos_request(source, cx, cy, max_dist, posMode)
@@ -1712,6 +1746,33 @@ async def handle_select(request: Request) -> JSONResponse:
     # No fire_tick() — it's a global broadcast for one user's panel-toggle.
     # The next natural HAFAS tick (≤30s) ships the selection; the client's
     # one-off fetch on panel-open covers the immediate-feedback case.
+    return JSONResponse(content={"ok": True})
+
+
+async def handle_refresh(request: Request) -> JSONResponse:
+    """Wake this subscriber's SSE loop to fetch fresh data for its current
+    viewport. Per-subscriber poke only (no global fire_tick), so a client
+    returning from a suspended tab cannot amplify upstream requests."""
+    raw = await _read_body_with_limit(request, SSE_BODY_LIMIT)
+    if raw is None:
+        _audit("body-too-large", _client_ip(request))
+        return _err_response("body_too_large")
+
+    sub, err = _lookup_subscriber(request)
+    if err or sub is None:
+        return _err_response(err or "unknown_connection")
+
+    if not _rate_check_request(request, sub):
+        return JSONResponse(
+            status_code=429,
+            content={"error": "rate_limit", "scope": "subscriber"},
+            headers={"Retry-After": "1"},
+        )
+
+    # Reset the REPORT_ONLY skip anchor so the woken loop emits immediately
+    # instead of waiting for the next tick-aligned push.
+    sub.last_emitted_tick_push_seq = None
+    await fanout.poke(sub)
     return JSONResponse(content={"ok": True})
 
 

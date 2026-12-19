@@ -67,6 +67,12 @@ describe('ui._stopSig — structural signature', () => {
     expect(pruned).not.toBe(full);
   });
 
+  it('changes when a realtime platform changes (same locX and times)', () => {
+    const a = ui._stopSig([{ locX: 0, dTimeS: '120000', dPlatfS: '2', dPlatfR: '2' }]);
+    const b = ui._stopSig([{ locX: 0, dTimeS: '120000', dPlatfS: '2', dPlatfR: '3' }]);
+    expect(b).not.toBe(a);
+  });
+
   it('changes when a stop is swapped (same length + times, different locX)', () => {
     const a = ui._stopSig([
       { locX: 0, dTimeS: '120000' },

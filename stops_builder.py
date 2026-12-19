@@ -4,7 +4,7 @@ Busradar DE — Stops Cache Builder
 Builds the stops cache by querying HAFAS LocGeoPos on a grid: the primary
 source at 5 km, additional configured sources at 10 km. Platforms are
 discovered via StationBoard (dur=1440) for the primary source. Runs once at
-startup (if cache is stale) and daily at 3:00.
+startup (if cache is stale) and weekly on Sunday at 3:00.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import math
 import os
 import time
 from collections.abc import Awaitable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -43,6 +43,8 @@ GRID_LON_MAX = 10.10
 GRID_STEP_KM = 5
 EXTRA_GRID_STEP_KM = 10
 MAX_EXTRA_GRID_POINTS = 4000
+REBUILD_WEEKDAY = 6  # Sunday (datetime.weekday: Monday=0)
+REBUILD_HOUR = 3
 
 LOG = logging.getLogger("stops_builder")
 
@@ -225,7 +227,7 @@ def _grid_points(
 ) -> list[tuple[float, float]]:
     """Grid points covering a (south, west, north, east) bbox. Oversized
     boxes are coarsened so a misconfigured coverage area cannot explode the
-    daily HAFAS call count."""
+    weekly HAFAS call count."""
     south, west, north, east = bbox
     step_deg = step_km / 111.0
     lat_count = int(max(0.0, north - south) / step_deg) + 1
@@ -493,16 +495,16 @@ async def _find_redundant_stops_parallel(
 
 
 def load_stops_cache() -> dict[str, Any] | None:
-    """Load whatever stops cache exists. The "stale after 3am" cutoff that
-    used to live here forced a synchronous-feeling startup rebuild every
-    time the server restarted after 3am — which fans out hundreds of
-    queued HAFAS coroutines through `build_stops_cache` and starves the
-    event loop for several seconds, making /api/health and the SSE
-    handshake time out. Serving yesterday's stops while the background
-    refresh runs is strictly better than serving nothing; the daily 3am
-    scheduler still keeps the file genuinely fresh on long-running
-    deploys. Callers that want to know whether a refresh is due call
-    is_stops_cache_stale(cached) on the SAME dict so the read-twice
+    """Load whatever stops cache exists. The "stale after the rebuild tick"
+    cutoff that used to live here forced a synchronous-feeling startup
+    rebuild every time the server restarted after the tick — which fans out
+    hundreds of queued HAFAS coroutines through `build_stops_cache` and
+    starves the event loop for several seconds, making /api/health and the
+    SSE handshake time out. Serving the last cached stops while the
+    background refresh runs is strictly better than serving nothing; the
+    weekly Sunday 3am scheduler still keeps the file fresh on
+    long-running deploys. Callers that want to know whether a refresh is
+    due call is_stops_cache_stale(cached) on the SAME dict so the read-twice
     TOCTOU window between load + staleness check disappears."""
     if not CACHE_FILE.exists():
         return None
@@ -513,11 +515,33 @@ def load_stops_cache() -> dict[str, Any] | None:
         return None
 
 
+def next_rebuild_time(now: datetime) -> datetime:
+    """Next weekly rebuild tick (Sunday 03:00) strictly after `now`."""
+    days_ahead = (REBUILD_WEEKDAY - now.weekday()) % 7
+    candidate = (now + timedelta(days=days_ahead)).replace(
+        hour=REBUILD_HOUR, minute=0, second=0, microsecond=0
+    )
+    if candidate <= now:
+        candidate += timedelta(days=7)
+    return candidate
+
+
+def _last_rebuild_tick(now: datetime) -> datetime:
+    """Most recent weekly rebuild tick at or before `now`."""
+    days_back = (now.weekday() - REBUILD_WEEKDAY) % 7
+    candidate = now.replace(hour=REBUILD_HOUR, minute=0, second=0, microsecond=0) - timedelta(
+        days=days_back
+    )
+    if candidate > now:
+        candidate -= timedelta(days=7)
+    return candidate
+
+
 def is_stops_cache_stale(cached: dict[str, Any] | None = None) -> bool:
-    """True iff the cache was built before the most recent 3am tick (or is
-    missing entirely). Pass the dict returned by load_stops_cache() to
-    avoid a second file read (and the TOCTOU window where the daily
-    rebuild could swap the file between the two reads)."""
+    """True iff the cache was built before the most recent weekly Sunday 3am
+    tick (or is missing entirely). Pass the dict returned by
+    load_stops_cache() to avoid a second file read (and the TOCTOU window
+    where the weekly rebuild could swap the file between the two reads)."""
     if cached is None:
         if not CACHE_FILE.exists():
             return True
@@ -529,24 +553,19 @@ def is_stops_cache_stale(cached: dict[str, Any] | None = None) -> bool:
         stamp = cached.get("checked_at") or cached.get("built_at", "2000-01-01")
         checked_at = datetime.fromisoformat(stamp)
         now = datetime.now()
-        reset_today = now.replace(hour=3, minute=0, second=0, microsecond=0)
-        return now >= reset_today and checked_at < reset_today
+        return checked_at < _last_rebuild_tick(now)
     except Exception:
         return True
 
 
-async def schedule_daily_rebuild() -> None:
+async def schedule_weekly_rebuild() -> None:
     while True:
         now = datetime.now()
-        next_run = now.replace(hour=3, minute=0, second=0, microsecond=0)
-        if now >= next_run:
-            from datetime import timedelta
-
-            next_run += timedelta(days=1)
+        next_run = next_rebuild_time(now)
         wait_seconds = (next_run - now).total_seconds()
         LOG.info(
             "Next stops cache rebuild at %s (in %.0f min)",
-            next_run.strftime("%H:%M"),
+            next_run.strftime("%Y-%m-%d %H:%M"),
             wait_seconds / 60,
         )
         await asyncio.sleep(wait_seconds)

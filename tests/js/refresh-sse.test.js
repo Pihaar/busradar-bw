@@ -741,11 +741,16 @@ describe('online / offline window handlers', () => {
     expect(instances.length).toBe(2);
   });
 
-  it('online clears the persistent error when the socket survived (OPEN)', () => {
+  it('online clears the persistent error and requests a pull when the socket survived (OPEN)', () => {
     startStream();
     instances[0].readyState = 1;
+    window.fetch = vi.fn(() => Promise.resolve({ status: 200 }));
     window.dispatchEvent(new Event('online'));
     expect(statusMock.clearPersistentError).toHaveBeenCalled();
+    expect(window.fetch).toHaveBeenCalledWith(
+      '/api/stream/refresh',
+      expect.objectContaining({ method: 'POST' }),
+    );
     expect(instances.length).toBe(1);
   });
 
@@ -762,6 +767,9 @@ function setVisibility(v) {
 }
 
 describe('visibilitychange handler', () => {
+  beforeEach(() => {
+    window.fetch = vi.fn(() => Promise.resolve({ status: 200 }));
+  });
   afterEach(() => setVisibility('visible'));
 
   it('is a no-op when the page is hidden', () => {
@@ -769,6 +777,15 @@ describe('visibilitychange handler', () => {
     setVisibility('hidden');
     document.dispatchEvent(new Event('visibilitychange'));
     expect(instances.length).toBe(0);
+    expect(window.fetch).not.toHaveBeenCalled();
+  });
+
+  it('is a no-op for non-visible, non-hidden states', () => {
+    state.map = makeMap();
+    setVisibility('prerender');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(instances.length).toBe(0);
+    expect(window.fetch).not.toHaveBeenCalled();
   });
 
   it('is a no-op when there is no map', () => {
@@ -787,7 +804,8 @@ describe('visibilitychange handler', () => {
     expect(instances.length).toBe(2);
   });
 
-  it('force-reconnects a stale-but-OPEN stream (stale-on-visible)', () => {
+  it('requests an SSE pull for a stale-but-OPEN stream and reconnects via watchdog', () => {
+    vi.useFakeTimers();
     state.map = makeMap();
     startStream();
     instances[0].readyState = 1;
@@ -795,7 +813,57 @@ describe('visibilitychange handler', () => {
     state.lastUpdate = Date.now() - 60000;
     setVisibility('visible');
     document.dispatchEvent(new Event('visibilitychange'));
-    expect(instances.length).toBe(2); // _forceReconnect opened a fresh stream
+    expect(window.fetch).toHaveBeenCalledWith(
+      '/api/stream/refresh',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(instances.length).toBe(1); // no immediate reconnect
+    expect(JSON.parse(busradarDump()).sse.pullPending).toBe(true);
+    vi.advanceTimersByTime(5000);
+    expect(instances.length).toBe(2); // watchdog opened a fresh stream
+  });
+
+  it('pulls after a long hidden period even when lastUpdate is fresh (buffered frames)', () => {
+    vi.useFakeTimers();
+    state.map = makeMap();
+    startStream();
+    instances[0].readyState = 1;
+    state.lastUpdate = Date.now();
+    setVisibility('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    vi.advanceTimersByTime(60000);
+    setVisibility('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(window.fetch).toHaveBeenCalledWith(
+      '/api/stream/refresh',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(instances.length).toBe(1);
+  });
+
+  it('force-reconnects a stale CONNECTING stream (readyState 0)', () => {
+    state.map = makeMap();
+    startStream();
+    instances[0].readyState = 0;
+    state.lastUpdate = Date.now() - 60000;
+    setVisibility('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(instances.length).toBe(2);
+    expect(window.fetch).not.toHaveBeenCalled();
+  });
+
+  it('hidden clears a pending pull watchdog', () => {
+    vi.useFakeTimers();
+    state.map = makeMap();
+    startStream();
+    instances[0].readyState = 1;
+    state.lastUpdate = Date.now() - 60000;
+    setVisibility('visible');
+    document.dispatchEvent(new Event('visibilitychange')); // arms pull
+    setVisibility('hidden');
+    document.dispatchEvent(new Event('visibilitychange')); // clears watchdog
+    vi.advanceTimersByTime(5000);
+    expect(instances.length).toBe(1);
   });
 
   it('does NOT reconnect a healthy fresh OPEN stream', () => {
@@ -805,6 +873,48 @@ describe('visibilitychange handler', () => {
     state.lastUpdate = Date.now();
     setVisibility('visible');
     document.dispatchEvent(new Event('visibilitychange'));
+    expect(instances.length).toBe(1);
+    expect(window.fetch).not.toHaveBeenCalled();
+  });
+
+  it('verbose pull logs the request', () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    window.__busradarVerbose = true;
+    state.map = makeMap();
+    startStream();
+    instances[0].readyState = 1;
+    state.lastUpdate = Date.now() - 60000;
+    setVisibility('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(logSpy).toHaveBeenCalledWith('[verbose]', 'sse pull requested', {
+      reason: 'stale-on-visible',
+    });
+    expect(window.fetch).toHaveBeenCalled();
+    logSpy.mockRestore();
+  });
+
+  it('a pull POST returning 401 triggers broken-session recovery', async () => {
+    state.map = makeMap();
+    startStream();
+    instances[0].readyState = 1;
+    state.lastUpdate = Date.now() - 60000;
+    window.fetch = vi.fn(() => Promise.resolve({ status: 401 }));
+    setVisibility('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => expect(instances.length).toBe(2));
+  });
+
+  it('a rejected pull POST is swallowed and the watchdog stays armed', async () => {
+    state.map = makeMap();
+    startStream();
+    instances[0].readyState = 1;
+    state.lastUpdate = Date.now() - 60000;
+    window.fetch = vi.fn(() => Promise.reject(new Error('offline')));
+    setVisibility('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(window.fetch).toHaveBeenCalled();
     expect(instances.length).toBe(1);
   });
 });

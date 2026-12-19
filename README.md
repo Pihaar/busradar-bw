@@ -36,7 +36,7 @@ python3 -m uvicorn proxy:app --host 0.0.0.0 --port 8000
   bestimmbar ist, dann Fail-open auf beide Steige)
 - Getrennte Linienfilter pro Tab (Abfahrten/Ankünfte unabhängig)
 - Fahrtverlauf mit grau/türkis Route-Split (gefahren/kommend)
-- "Bus folgen" (Karte folgt Bus automatisch)
+- "Fahrzeug folgen" (Karte folgt Bus/Zug automatisch)
 - "Route zeigen" (fitBounds auf gesamte Polyline)
 - Fortschrittsbalken in der Halteliste (sekundengenau animiert)
 - URL-State (Kartenposition + Selektion im Hash, F5-safe, teilbar)
@@ -48,6 +48,7 @@ python3 -m uvicorn proxy:app --host 0.0.0.0 --port 8000
 - Client-Einstellungen (Interpolation, Positionsmodus, Theme, Sprache, Cache-Reset)
 - About/Impressum Dialog
 - Server-Sent Events (Push statt Polling, Frontend pollt nicht mehr)
+- Gezielter SSE-Pull nach Tab-Resume/Stale-Phase; Reconnect-Watchdog als Fallback
 - Auto-Reconnect mit Backoff (1/2/5/15/15s + Jitter), Terminal-Banner nach 5 Fehlschlägen
 - PWA: Service Worker + Web App Manifest (installierbar, offline-capable)
 
@@ -57,6 +58,7 @@ python3 -m uvicorn proxy:app --host 0.0.0.0 --port 8000
 [Browser: Leaflet + Vanilla JS + i18n + Service Worker]
         ↓ EventSource /api/stream/  (persistent, server pushes vehicles/journey/stationboard)
         ↓ POST /api/stream/viewport (Map-Pan/Zoom, debounced 250ms)
+        ↓ POST /api/stream/refresh  (gezielter Pull nach Resume/Stale)
         ↓ POST /api/stream/select   (Bus/Stop-Auswahl)
 [proxy.py (FastAPI + uvicorn + httpx)]
         ↓ POST (async, cached, tick-aware, singleflight)
@@ -116,6 +118,7 @@ werden sie via esbuild zu einer minifizierten `init.js` gebündelt und nur diese
 |----------|---------|-------------|
 | `/api/stream/` | GET | SSE-Connection (`subscribe`, `vehicles`, `journey`, `stationboard`, `connected`, `error`) |
 | `/api/stream/viewport` | POST | Sichtbaren Bbox an Subscriber binden (HttpOnly-Cookie-bound) |
+| `/api/stream/refresh` | POST | Subscriber gezielt wecken und aktuellen Viewport sofort abrufen |
 | `/api/stream/select` | POST | Aktuelle Auswahl an Subscriber binden (journey/stationboard/none) |
 | `/api/journey` | POST | Fahrtdetails + Polyline (Click-Time, parallel zum SSE-Push) |
 | `/api/stationboard` | POST | Abfahrten/Ankünfte (Click-Time, ARR über tab-switch; optional `source`) |

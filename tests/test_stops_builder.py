@@ -117,7 +117,7 @@ class TestLoadStopsCache:
             json.dumps(
                 {
                     "stops": [{"name": "old"}],
-                    "built_at": "2026-05-22T02:00:00",
+                    "built_at": "2026-05-16T02:00:00",
                 }
             )
         )
@@ -166,6 +166,25 @@ class TestLoadStopsCache:
         )
         cached = load_stops_cache()
         assert stops_builder.is_stops_cache_stale(cached) is False
+
+    def test_sunday_before_tick_uses_previous_week(self, monkeypatch):
+        fake_now = datetime(2026, 5, 24, 2, 0, 0)  # Sunday before 03:00
+        monkeypatch.setattr(
+            stops_builder,
+            "datetime",
+            type(
+                "FakeDT",
+                (),
+                {
+                    "now": staticmethod(lambda: fake_now),
+                    "fromisoformat": datetime.fromisoformat,
+                },
+            ),
+        )
+        fresh = {"checked_at": "2026-05-17T03:03:00"}
+        assert stops_builder.is_stops_cache_stale(fresh) is False
+        stale = {"checked_at": "2026-05-16T03:00:00"}
+        assert stops_builder.is_stops_cache_stale(stale) is True
 
     def test_missing_file_is_stale(self, tmp_path, monkeypatch):
         monkeypatch.setattr(stops_builder, "CACHE_FILE", tmp_path / "no.json")
@@ -579,11 +598,11 @@ class TestCacheVersioning:
         )
 
 
-class TestScheduleDailyRebuild:
+class TestScheduleWeeklyRebuild:
     @pytest.mark.asyncio
     async def test_computes_next_run_and_rebuilds(self, monkeypatch):
-        # Freeze "now" just after 3am so next_run rolls to tomorrow, then make
-        # the single sleep raise CancelledError after triggering one rebuild.
+        # Freeze "now" on a Saturday so next_run is the upcoming Sunday, then
+        # make the sleep raise CancelledError after triggering one rebuild.
         import stops_builder as sb
 
         now_dt = datetime(2026, 5, 23, 3, 30, 0)
@@ -612,14 +631,14 @@ class TestScheduleDailyRebuild:
         monkeypatch.setattr(sb.asyncio, "sleep", fake_sleep)
 
         with pytest.raises(asyncio.CancelledError):
-            await sb.schedule_daily_rebuild()
+            await sb.schedule_weekly_rebuild()
         assert build_called["n"] >= 1
 
     @pytest.mark.asyncio
     async def test_before_3am_runs_today(self, monkeypatch):
         import stops_builder as sb
 
-        now_dt = datetime(2026, 5, 23, 1, 0, 0)  # before 3am → next_run today
+        now_dt = datetime(2026, 5, 23, 1, 0, 0)  # Saturday → next Sunday 03:00
 
         class FakeDT:
             @staticmethod
@@ -638,7 +657,7 @@ class TestScheduleDailyRebuild:
 
         monkeypatch.setattr(sb.asyncio, "sleep", fake_sleep)
         with pytest.raises(asyncio.CancelledError):
-            await sb.schedule_daily_rebuild()
+            await sb.schedule_weekly_rebuild()
 
     @pytest.mark.asyncio
     async def test_rebuild_exception_logged_and_loop_survives(self, monkeypatch, caplog):
@@ -671,8 +690,28 @@ class TestScheduleDailyRebuild:
             caplog.at_level("ERROR", logger="stops_builder"),
             pytest.raises(asyncio.CancelledError),
         ):
-            await sb.schedule_daily_rebuild()
+            await sb.schedule_weekly_rebuild()
         assert any("rebuild failed" in r.message for r in caplog.records)
+
+
+class TestNextRebuildTime:
+    def test_returns_upcoming_sunday_before_tick(self):
+        # Sunday 02:00 -> same day 03:00
+        now = datetime(2026, 5, 24, 2, 0, 0)
+        assert stops_builder.next_rebuild_time(now) == datetime(2026, 5, 24, 3, 0, 0)
+
+    def test_returns_next_week_after_tick(self):
+        # Sunday 03:30 -> next Sunday 03:00
+        now = datetime(2026, 5, 24, 3, 30, 0)
+        assert stops_builder.next_rebuild_time(now) == datetime(2026, 5, 31, 3, 0, 0)
+
+    def test_weekday_rolls_to_upcoming_sunday(self):
+        now = datetime(2026, 5, 20, 12, 0, 0)  # Wednesday
+        assert stops_builder.next_rebuild_time(now) == datetime(2026, 5, 24, 3, 0, 0)
+
+    def test_exact_tick_rolls_to_next_week(self):
+        now = datetime(2026, 5, 24, 3, 0, 0)
+        assert stops_builder.next_rebuild_time(now) == datetime(2026, 5, 31, 3, 0, 0)
 
 
 class TestBuildStopsCacheSuccess:

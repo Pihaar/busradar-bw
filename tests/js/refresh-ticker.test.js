@@ -97,6 +97,8 @@ beforeEach(() => {
   state._lastConnectedClients = undefined;
   state._errorUntil = 0;
   settings.current = { posMode: 'CALC', showLocation: false };
+  window.fetch = vi.fn(() => Promise.resolve({ status: 200 }));
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
 
   // navigator.onLine defaults to true in happy-dom; make it explicit.
   _origOnline = Object.getOwnPropertyDescriptor(navigator, 'onLine');
@@ -218,43 +220,107 @@ describe('1s ticker — stale-stream guard (flip dot to offline)', () => {
   });
 });
 
-describe('1s ticker — stale-timer force-reconnect', () => {
-  it('force-reconnects when stale, the socket claims OPEN, and we are online', () => {
+describe('1s ticker — stale-timer pull + reconnect fallback', () => {
+  function fireVehicles(es, payload) {
+    es.listeners.vehicles[0]({ data: JSON.stringify(payload) });
+  }
+
+  it('requests an SSE pull when stale, open, online and visible', () => {
     startStream();
     instances[0].readyState = 1;
     state.lastUpdate = BASE - 46000; // stale
     vi.advanceTimersByTime(1000);
-    // _forceReconnect closes the old ES and opens a new one.
+    expect(window.fetch).toHaveBeenCalledWith(
+      '/api/stream/refresh',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(instances.length).toBe(1); // no immediate reconnect
+  });
+
+  it('falls back to force-reconnect when the pull watchdog expires', () => {
+    startStream();
+    instances[0].readyState = 1;
+    state.lastUpdate = BASE - 46000;
+    vi.advanceTimersByTime(1000); // pull starts, watchdog armed for 5 s
+    vi.advanceTimersByTime(4999);
+    expect(instances.length).toBe(1);
+    vi.advanceTimersByTime(1);
     expect(instances.length).toBe(2);
   });
 
-  it('does not force-reconnect while offline (offline path owns the UI)', () => {
+  it('coalesces repeated stale ticks while a pull is pending', () => {
+    startStream();
+    instances[0].readyState = 1;
+    state.lastUpdate = BASE - 46000;
+    vi.advanceTimersByTime(3000);
+    expect(window.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('a fresh vehicles frame clears the pull watchdog', () => {
+    startStream();
+    const es = instances[0];
+    es.readyState = 1;
+    state.lastUpdate = BASE - 46000;
+    state.serverTimeMin = 600;
+    state.serverTimeStamp = BASE;
+    vi.advanceTimersByTime(1000); // pull armed
+    fireVehicles(es, { vehicles: [], serverTime: '100000' });
+    vi.advanceTimersByTime(5000);
+    expect(instances.length).toBe(1);
+  });
+
+  it('a stale buffered vehicles frame does not clear the pull watchdog', () => {
+    startStream();
+    const es = instances[0];
+    es.readyState = 1;
+    state.lastUpdate = BASE - 46000;
+    state.serverTimeMin = 600;
+    state.serverTimeStamp = BASE;
+    vi.advanceTimersByTime(1000); // pull armed
+    fireVehicles(es, { vehicles: [], serverTime: '095000' }); // 10 min old
+    vi.advanceTimersByTime(5000);
+    expect(instances.length).toBe(2);
+  });
+
+  it('does not pull while offline (offline path owns the UI)', () => {
     Object.defineProperty(navigator, 'onLine', { value: false, configurable: true });
     startStream();
     instances[0].readyState = 1;
     state.lastUpdate = BASE - 46000;
     vi.advanceTimersByTime(1000);
+    expect(window.fetch).not.toHaveBeenCalled();
     expect(instances.length).toBe(1);
   });
 
-  it('does not force-reconnect when the socket is not OPEN', () => {
+  it('does not pull when the socket is not OPEN', () => {
     startStream();
     instances[0].readyState = 0; // CONNECTING
     state.lastUpdate = BASE - 46000;
     vi.advanceTimersByTime(1000);
+    expect(window.fetch).not.toHaveBeenCalled();
     expect(instances.length).toBe(1);
   });
 
-  it('force-reconnect is rate-limited by the 15s cooldown', () => {
+  it('does not pull while the document is hidden', () => {
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
     startStream();
     instances[0].readyState = 1;
     state.lastUpdate = BASE - 46000;
     vi.advanceTimersByTime(1000);
-    expect(instances.length).toBe(2);
-    // Immediately stale again within the cooldown → no third instance.
-    instances[1].readyState = 1;
+    expect(window.fetch).not.toHaveBeenCalled();
+    expect(instances.length).toBe(1);
+  });
+
+  it('force-reconnect fallback is rate-limited by the 15s cooldown', () => {
+    startStream();
+    instances[0].readyState = 1;
     state.lastUpdate = BASE - 46000;
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(6000); // pull at 1 s, watchdog reconnect at 6 s
+    expect(instances.length).toBe(2);
+    // Stale again and the next watchdog fires within the cooldown → no third instance.
+    instances[1].readyState = 1;
+    state.lastUpdate = Date.now() - 46000;
+    vi.advanceTimersByTime(6000);
     expect(instances.length).toBe(2);
   });
 });

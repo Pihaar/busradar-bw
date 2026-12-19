@@ -117,6 +117,7 @@ from sse_handler import (  # noqa: F401
     _read_body_with_limit,
     client_activity,
     feed_health_snapshot,
+    handle_refresh,
     handle_select,
     handle_sse_stream,
     handle_trains,
@@ -265,7 +266,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         if not skip_rebuild:
             background_tasks.append(asyncio.create_task(_build_stops_on_startup(app)))
 
-    background_tasks.append(asyncio.create_task(schedule_daily_rebuild_wrapper(app)))
+    background_tasks.append(asyncio.create_task(schedule_weekly_rebuild_wrapper(app)))
 
     # Keep the Steig cache warm so a multi-Steig board (Walldorf-Drehscheibe) is
     # platform-filtered immediately on open instead of after a cold backfill.
@@ -333,18 +334,16 @@ async def _build_stops_on_startup(app: FastAPI) -> None:
         app.state.stops_rebuilding = False
 
 
-async def schedule_daily_rebuild_wrapper(app: FastAPI) -> None:
+async def schedule_weekly_rebuild_wrapper(app: FastAPI) -> None:
     import time as _t
 
-    from stops_builder import build_stops_cache
+    from stops_builder import build_stops_cache, next_rebuild_time
 
     while True:
-        from datetime import datetime, timedelta
+        from datetime import datetime
 
         now = datetime.now()
-        next_run = now.replace(hour=3, minute=0, second=0, microsecond=0)
-        if now >= next_run:
-            next_run += timedelta(days=1)
+        next_run = next_rebuild_time(now)
         wait_seconds = (next_run - now).total_seconds()
         log.info("Next stops rebuild at %s", next_run.strftime("%Y-%m-%d %H:%M"))
         await asyncio.sleep(wait_seconds)
@@ -354,12 +353,12 @@ async def schedule_daily_rebuild_wrapper(app: FastAPI) -> None:
             data = await build_stops_cache()
             app.state.stops_data = data
             log.info(
-                "Daily stops rebuild complete: %d stops in %.0fs",
+                "Weekly stops rebuild complete: %d stops in %.0fs",
                 cast("dict[str, Any]", data).get("count", 0),
                 _t.time() - t0,
             )
         except Exception as e:
-            log.error("Daily stops rebuild failed after %.0fs: %s", _t.time() - t0, e)
+            log.error("Weekly stops rebuild failed after %.0fs: %s", _t.time() - t0, e)
         finally:
             app.state.stops_rebuilding = False
 
@@ -808,7 +807,7 @@ async def health(request: Request) -> dict[str, Any]:
         "version": _VERSION,
         "circuit_breaker": "open" if breaker.is_open else "closed",
         "failures": breaker.failures,
-        # True while either the startup or the daily 3am stops-cache
+        # True while either the startup or the weekly Sunday 3am stops-cache
         # rebuild is running. The rebuild fans out hundreds of HAFAS
         # calls (~600 grid points + per-stop platform discovery) and
         # takes a few minutes; surfacing it here lets operators tell
@@ -1106,6 +1105,11 @@ async def stream_viewport(request: Request) -> JSONResponse:
 @app.post("/api/stream/select")
 async def stream_select(request: Request) -> JSONResponse:
     return await handle_select(request)
+
+
+@app.post("/api/stream/refresh")
+async def stream_refresh(request: Request) -> JSONResponse:
+    return await handle_refresh(request)
 
 
 @app.post("/api/stream/trains")

@@ -1147,6 +1147,20 @@ class TestDedupVehicles:
         assert len(sse_handler._dedup_vehicles([a, b, c])) == 3
 
 
+class TestFilterVehiclesToRing:
+    def test_keeps_inside_and_coordinate_free_drops_outside(self):
+        cx, cy = 8_310_000, 49_510_000
+        inside = {"jid": "in", "lat": 49.511, "lon": 8.31}
+        outside = {"jid": "out", "lat": 49.56, "lon": 8.31}
+        no_lat = {"jid": "nl", "lon": 8.31}
+        no_lon = {"jid": "no", "lat": 49.511}
+        string_coord = {"jid": "str", "lat": "49.56", "lon": "8.31"}
+        out = sse_handler._filter_vehicles_to_ring(
+            [inside, outside, no_lat, no_lon, string_coord], cx, cy, 1500
+        )
+        assert out == [inside, no_lat, no_lon, string_coord]
+
+
 class TestFeedHealth:
     @pytest.fixture(autouse=True)
     def _clear(self):
@@ -1411,6 +1425,97 @@ class TestMultiSourceViewport:
         assert requests["bw"]["trainPosMode"] == "CALC"
         assert requests["rmv"]["jnyFltrL"][0]["value"] == "192"
         assert requests["rmv"]["trainPosMode"] == "CALC"
+
+    @staticmethod
+    def _trip_jid(serial):
+        return (
+            f"2|#VN#1#ST#1#PI#0#ZI#{serial}#TA#1#DA#191226#1S#9301228#1T#1135#"
+            "LS#9304039#LT#1225#PU#80#RT#1#CA#Bus#ZE#721#ZB#Bus  721#"
+        )
+
+    @pytest.mark.asyncio
+    async def test_small_viewport_uses_min_ring_and_trims_after_dedup(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+        rings = {}
+
+        async def fake(app, method, req, source=None):
+            rings[source["id"]] = req["ring"]["maxDist"]
+            if source["id"] == "bw":
+                # Live copy 5.5 km away — outside the ~1.3 km viewport ring,
+                # inside the 15 km multi-source dedup ring.
+                return {
+                    "jnyL": [
+                        {
+                            "jid": self._trip_jid(111),
+                            "line": "721",
+                            "direction": "X",
+                            "lat": 49.56,
+                            "lon": 8.31,
+                            "delay": 17,
+                        }
+                    ]
+                }
+            return {
+                "jnyL": [
+                    {
+                        "jid": self._trip_jid(222),
+                        "line": "721",
+                        "direction": "X",
+                        "lat": 49.51,
+                        "lon": 8.31,
+                        "delay": None,
+                    }
+                ]
+            }
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(
+            None, (49.50, 8.30, 49.52, 8.32), "CALC"
+        )
+        assert rings == {"bw": 15000, "rmv": 15000}
+        # Dedup picked the live BW copy (outside the visible ring), then trim
+        # dropped it; the RMV plan copy inside the viewport must not survive.
+        assert out["vehicles"] == []
+
+    @pytest.mark.asyncio
+    async def test_live_copy_inside_viewport_wins_and_survives_trim(self, monkeypatch):
+        self._configure(monkeypatch, self._sources())
+
+        async def fake(app, method, req, source=None):
+            if source["id"] == "bw":
+                return {
+                    "jnyL": [
+                        {
+                            "jid": self._trip_jid(111),
+                            "line": "721",
+                            "direction": "X",
+                            "lat": 49.51,
+                            "lon": 8.31,
+                            "delay": 17,
+                        }
+                    ]
+                }
+            return {
+                "jnyL": [
+                    {
+                        "jid": self._trip_jid(222),
+                        "line": "721",
+                        "direction": "X",
+                        "lat": 49.56,
+                        "lon": 8.31,
+                        "delay": None,
+                    }
+                ]
+            }
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_vehicles_for_viewport(
+            None, (49.50, 8.30, 49.52, 8.32), "CALC"
+        )
+        assert [v["source"] for v in out["vehicles"]] == ["bw"]
+        assert out["vehicles"][0]["delay"] == 17
 
     @pytest.mark.asyncio
     async def test_enabled_sources_limit_the_fetch(self, monkeypatch):

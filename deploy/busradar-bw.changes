@@ -1,4 +1,23 @@
 -------------------------------------------------------------------
+Sat Dec 19 12:31:57 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- SSE recovery: add targeted POST /api/stream/refresh (per-subscriber poke,
+  REPORT_ONLY anchor reset, body-size limit). Client pulls after long hidden
+  periods, stale ticks and reconnect, with a 5 s reconnect fallback; buffered
+  stale vehicles frames are dropped by server-time lag, and busradarDump
+  reports pullPending.
+- Journey stops: hide HAFAS KA course-section metadata; suppress the generic
+  partial-cancellation message when no stop is actually omitted; mark "Halt
+  geändert" only for scheduled-time or Gleis/Steig changes and keep
+  realtime-only replacements as normal stops. Show Gleis/Steig per stop
+  (rail and bus platform fields, including object values and change arrows).
+- Multi-source dedup: query with at least a 15 km ring when multiple sources
+  are active so schedule-only and delayed live copies share a snapshot, then
+  trim back to the viewport ring after dedup.
+- Stops cache: rebuild weekly on Sunday 03:00 and match staleness against the
+  last weekly tick; follow button renamed to "Fahrzeug folgen".
+
+-------------------------------------------------------------------
 Sat Dec 19 10:01:08 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - Journey stops: collapse HAFAS's cancelled-stop plus added-replacement
