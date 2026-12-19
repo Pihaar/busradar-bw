@@ -319,3 +319,19 @@ class TestGroupStops:
         out = sh.group_stops([rail, rmv], priority={"bw": 0, "rmv": 1})
         assert [s["lid"] for s in out] == [rail["lid"]]
         assert out[0]["alternates"][0]["lid"] == rmv["lid"]
+        # With rail hidden, the hidden platform still anchors the station so a
+        # parentless bus stop attaches as alternate to the remaining bus platform.
+        bus = _stop(
+            _lid("A×de:08221:1160:1:D,b×BRN_1"),
+            "Heidelberg Hauptbahnhof",
+            49.40492,
+            8.6758,
+            "bw",
+        )
+        bus_out = sh.group_stops(
+            [rail, bus, rmv],
+            allowed_modes={"bus"},
+            priority={"bw": 0, "rmv": 1},
+        )
+        assert [s["lid"] for s in bus_out] == [bus["lid"]]
+        assert bus_out[0]["alternates"][0]["lid"] == rmv["lid"]

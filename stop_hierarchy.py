@@ -193,8 +193,6 @@ def group_stops(
         if not source_allowed(raw, allowed_sources):
             continue
         entry = enrich_stop(raw, train_source_ids)
-        if not mode_allowed(entry, allowed_modes):
-            continue
         enriched.append((idx, entry))
     if not enriched:
         return []
@@ -252,7 +250,9 @@ def group_stops(
 
     result: list[dict[str, Any]] = []
     for grp in groups:
-        entries: list[dict[str, Any]] = grp["entries"]
+        entries = [e for e in grp["entries"] if mode_allowed(e, allowed_modes)]
+        if not entries:
+            continue
         platform_entries = [e for e in entries if e.get("platform_id")]
         if platform_entries:
             canonical_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}

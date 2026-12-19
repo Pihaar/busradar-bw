@@ -1,4 +1,11 @@
 -------------------------------------------------------------------
+Sat Dec 19 09:55:00 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- Stops: keep rail/SEV platforms as station anchors while filtering by
+  mode, so parentless source entries attach consistently as alternates
+  even when trains are disabled (e.g. Heidelberg Hauptbahnhof).
+
+-------------------------------------------------------------------
 Sat Dec 19 09:31:33 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - Stops: group cross-source stops by DHID/IFOPT hierarchy instead of
