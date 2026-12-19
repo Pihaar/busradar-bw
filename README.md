@@ -27,7 +27,7 @@ python3 -m uvicorn proxy:app --host 0.0.0.0 --port 8000
 - Tick-aware Cache (synchronisiert auf HAFAS-Update-Tick, vermeidet stale data)
 - Richtungspfeile auf Bus-Markern
 - Haltestellensuche (deutschlandweit je nach konfigurierten Quellen; reine Ziffern-Eingabe = direkte Stop-ID/extId-Suche)
-- Haltestellen-Hierarchie nach DHID/IFOPT: Bussteig, Gleis und SEV getrennt, quellenübergreifende Duplikate zusammengeführt, Quellenauswahl pro Haltestelle
+- Haltestellen-Hierarchie nach DHID/IFOPT: Bussteig, Gleis und SEV getrennt, quellenübergreifende Duplikate zusammengeführt, Quellenauswahl pro Haltestelle; Rail-Stop-Cache aus der Zugquelle
 - Zugtracking mit eigenen Rail-Stops/Gleisen, die beim Aktivieren des Zug-Layers eingeblendet werden
 - Liniensuche über die konfigurierten Quellen (findet Busse auch außerhalb des Viewports)
 - Abfahrts-/Ankünftetafel pro Haltestelle mit Bussteig-Zuordnung

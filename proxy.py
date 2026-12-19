@@ -632,7 +632,7 @@ async def search_stops(
             ext_id = str(s.get("extId", ""))
             if ext_id != q_stripped and not ext_id.startswith(q_stripped):
                 continue
-            if not stop_hierarchy.source_allowed(s, allowed_sources):
+            if not stop_hierarchy.source_allowed(s, allowed_sources, train_ids):
                 continue
             entry = stop_hierarchy.enrich_stop(s, train_ids)
             if not stop_hierarchy.mode_allowed(entry, allowed_modes):
@@ -648,7 +648,7 @@ async def search_stops(
     results = []
     seen_coords = set()
     for s in all_stops:
-        if not stop_hierarchy.source_allowed(s, allowed_sources):
+        if not stop_hierarchy.source_allowed(s, allowed_sources, train_ids):
             continue
         name_lower = str(s.get("name") or "").lower()
         if not all(w in name_lower for w in query_words):

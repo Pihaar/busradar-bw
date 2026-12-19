@@ -65,6 +65,7 @@ class TestDhidParsing:
         assert sh.classify_mode(["b×DB_123", "b×BRN_1"], "bw", frozenset()) == "bus"
         assert sh.classify_mode(["b×DBSEV_1", "b×DB_2"], "bw", frozenset()) == "sev"
         assert sh.classify_mode([], "trains", frozenset({"trains"})) == "rail"
+        assert sh.classify_mode(["b×DBSEV_1"], "trains", frozenset({"trains"})) == "rail"
 
     def test_enrich_stop(self) -> None:
         raw = _stop(
@@ -149,6 +150,8 @@ class TestFallbackAndFilters:
         assert sh.source_allowed({}, {"bw"})
         assert sh.source_allowed({"source": "bw"}, {"bw"})
         assert not sh.source_allowed({"source": "rmv"}, {"bw"})
+        assert sh.source_allowed({"source": "trains"}, {"bw"}, frozenset({"trains"}))
+        assert not sh.source_allowed({"source": "rmv"}, {"bw"}, frozenset({"trains"}))
         assert sh.mode_allowed({"mode": "rail"}, None)
         assert sh.mode_allowed({"mode": "rail"}, {"rail"})
         assert not sh.mode_allowed({"mode": "rail"}, {"bus"})
@@ -298,6 +301,18 @@ class TestGroupStops:
     def test_train_source_without_metadata_is_rail(self) -> None:
         t = _stop("A=1@L=1@", "Bahnhof", 49.0, 8.0, "trains")
         out = sh.group_stops([t], train_source_ids=frozenset({"trains"}))
+        assert out[0]["mode"] == "rail"
+        assert out[0]["board_source"] == "trains"
+
+    def test_train_source_ignores_provider_source_filter(self) -> None:
+        t = _stop("A=1@L=1@", "Berlin Hauptbahnhof", 52.52, 13.36, "trains")
+        out = sh.group_stops(
+            [t],
+            allowed_sources={"bw", "rmv"},
+            allowed_modes={"rail"},
+            train_source_ids=frozenset({"trains"}),
+        )
+        assert [s["lid"] for s in out] == ["A=1@L=1@"]
         assert out[0]["mode"] == "rail"
         assert out[0]["board_source"] == "trains"
 

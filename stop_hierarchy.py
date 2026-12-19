@@ -56,10 +56,10 @@ def parse_dhid(gids: list[str]) -> tuple[str, str, str]:
 
 def classify_mode(gids: list[str], source: str, train_source_ids: frozenset[str]) -> str:
     """Classify a stop as `sev`, `rail` or `bus` from source and GID metadata."""
-    if any(gid.startswith("b×DBSEV_") for gid in gids):
-        return "sev"
     if source in train_source_ids:
         return "rail"
+    if any(gid.startswith("b×DBSEV_") for gid in gids):
+        return "sev"
     has_db = any(gid.startswith("b×DB_") for gid in gids)
     has_other_operator = any(
         gid.startswith("b×") and not gid.startswith("b×DB_") and not gid.startswith("b×DBSEV_")
@@ -139,10 +139,16 @@ def fallback_stops_match(
     return False
 
 
-def source_allowed(stop: dict[str, Any], allowed: set[str] | None) -> bool:
+def source_allowed(
+    stop: dict[str, Any],
+    allowed: set[str] | None,
+    train_source_ids: frozenset[str] = frozenset(),
+) -> bool:
     if allowed is None:
         return True
     source = stop.get("source")
+    if source and str(source) in train_source_ids:
+        return True
     return not source or str(source) in allowed
 
 
@@ -190,7 +196,7 @@ def group_stops(
     priority = priority or {}
     enriched: list[tuple[int, dict[str, Any]]] = []
     for idx, raw in enumerate(stops):
-        if not source_allowed(raw, allowed_sources):
+        if not source_allowed(raw, allowed_sources, train_source_ids):
             continue
         entry = enrich_stop(raw, train_source_ids)
         enriched.append((idx, entry))

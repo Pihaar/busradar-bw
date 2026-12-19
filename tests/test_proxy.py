@@ -1127,3 +1127,71 @@ class TestStopDedupEndpoints:
         assert resp.json()["count"] == 0
         resp_rmv = await client.get("/api/search?q=9303489&sources=rmv")
         assert resp_rmv.json()["results"][0]["lid"] == "rmv-wald"
+
+
+class TestRailSourceStops:
+    STOP = {
+        "lid": "A=1@O=Berlin Hauptbahnhof@L=8011160@i=A×de:11000:900000001:1:1,b×DB_801116001@",
+        "extId": "8011160",
+        "name": "Berlin Hauptbahnhof",
+        "lat": 52.525,
+        "lon": 13.369,
+        "source": "trains",
+        "platform": "1",
+    }
+    BUS = {
+        "lid": "bw-berlin-bus",
+        "extId": "12345",
+        "name": "Berlin Bus",
+        "lat": 52.535,
+        "lon": 13.38,
+        "source": "bw",
+    }
+
+    @pytest.fixture(autouse=True)
+    def inject(self, monkeypatch):
+        import json
+
+        import busradar_config
+
+        monkeypatch.setenv(
+            "BUSRADAR_HAFAS_SOURCES",
+            json.dumps(
+                [
+                    {"id": "bw", "endpoint": "https://b.example/m", "aid": "B"},
+                    {
+                        "id": "trains",
+                        "role": "trains",
+                        "endpoint": "https://t.example/m",
+                        "aid": "T",
+                        "products": {"rail": 31},
+                    },
+                ]
+            ),
+        )
+        busradar_config.reset()
+        app.state.stops_data = {"stops": [self.STOP, self.BUS], "built_at": "2026-12-19T00:00:00"}
+        yield
+        app.state.stops_data = {"stops": []}
+        busradar_config.reset()
+
+    @pytest.mark.asyncio
+    async def test_train_stop_survives_bus_provider_source_filter(self, client):
+        resp = await client.get(
+            "/api/stops?lat=52.525&lon=13.369&radius=5000"
+            "&sources=bw,nrw,rmv,saar&modes=bus,sev,rail"
+        )
+        assert resp.status_code == 200
+        stops = resp.json()["stops"]
+        assert {s["extId"] for s in stops} == {"8011160", "12345"}
+        rail = next(s for s in stops if s["extId"] == "8011160")
+        assert rail["mode"] == "rail"
+        assert rail["board_source"] == "trains"
+
+    @pytest.mark.asyncio
+    async def test_train_stop_search_and_id_search_with_provider_filter(self, client):
+        resp = await client.get("/api/search?q=Berlin Hauptbahnhof&sources=bw&modes=rail")
+        assert resp.json()["count"] == 1
+        assert resp.json()["results"][0]["extId"] == "8011160"
+        id_resp = await client.get("/api/search?q=8011160&sources=bw&modes=rail")
+        assert id_resp.json()["results"][0]["extId"] == "8011160"

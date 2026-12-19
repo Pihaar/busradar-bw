@@ -24,6 +24,7 @@ from typing import Any, TypeVar, cast
 import httpx
 
 import busradar_config
+import stop_hierarchy
 from hafas import _build_hafas_envelope, extract_platform
 
 _T = TypeVar("_T")
@@ -42,6 +43,7 @@ GRID_LON_MIN = 7.55
 GRID_LON_MAX = 10.10
 GRID_STEP_KM = 5
 EXTRA_GRID_STEP_KM = 10
+RAIL_GRID_STEP_KM = 20
 MAX_EXTRA_GRID_POINTS = 4000
 REBUILD_WEEKDAY = 6  # Sunday (datetime.weekday: Monday=0)
 REBUILD_HOUR = 3
@@ -80,6 +82,7 @@ async def _fetch_stops_in_radius(
     lon: float,
     radius: int,
     source: dict[str, Any] | None = None,
+    loc_filter: str | None = None,
 ) -> list[dict[str, Any]]:
     req = {
         "ring": {
@@ -89,6 +92,8 @@ async def _fetch_stops_in_radius(
         "getPOIs": False,
         "getStops": True,
     }
+    if loc_filter is not None:
+        req["locFltrL"] = [{"type": "PROD", "mode": "INC", "value": loc_filter}]
     res = (
         await _hafas_call(client, "LocGeoPos", req)
         if source is None
@@ -100,7 +105,10 @@ async def _fetch_stops_in_radius(
 
 
 async def _discover_platforms(
-    client: httpx.AsyncClient, lid: str, source: dict[str, Any] | None = None
+    client: httpx.AsyncClient,
+    lid: str,
+    source: dict[str, Any] | None = None,
+    product_filter: str = "32",
 ) -> list[dict[str, Any]]:
     platforms = []
     seen = set()
@@ -110,7 +118,7 @@ async def _discover_platforms(
             "stbLoc": {"lid": lid},
             "type": board_type,
             "dur": 1440,
-            "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "32"}],
+            "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": product_filter}],
         }
         res = (
             await _hafas_call(client, "StationBoard", req)
@@ -142,7 +150,7 @@ async def _discover_platforms(
             if crd.get("x", 0) == 0 or crd.get("y", 0) == 0:
                 continue
 
-            gid_l = loc.get("gidL") or []
+            gid_l = _loc_gids(loc)
             has_physical = any(g.startswith("b×") for g in gid_l)
             if not has_physical:
                 continue
@@ -169,11 +177,18 @@ def _dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return math.sqrt(dlat * dlat + dlon * dlon)
 
 
+def _loc_gids(loc: dict[str, Any]) -> list[str]:
+    gids = list(loc.get("gidL") or [])
+    if not gids:
+        gids = stop_hierarchy.gids_from_lid(str(loc.get("lid") or ""))
+    return gids
+
+
 def _parse_stop(loc: dict[str, Any], require_physical: bool = True) -> dict[str, Any] | None:
     crd = loc.get("crd", {})
     if crd.get("x", 0) == 0 or crd.get("y", 0) == 0:
         return None
-    gid_l = loc.get("gidL") or []
+    gid_l = _loc_gids(loc)
     if require_physical:
         if not any(g.startswith("b×") for g in gid_l):
             return None
@@ -253,8 +268,10 @@ async def build_stops_cache() -> dict[str, Any] | None:
     primary = busradar_config.primary_source()
     primary_id = _source_id(primary) if primary is not None else ""
     extra_sources: list[tuple[dict[str, Any], tuple[float, float, float, float]]] = []
+    rail_sources: list[dict[str, Any]] = []
     for src in sources:
         if busradar_config.is_train_source(src):
+            rail_sources.append(src)
             continue
         if src is primary or _source_id(src) == primary_id:
             continue
@@ -347,15 +364,75 @@ async def build_stops_cache() -> dict[str, Any] | None:
                 sum(1 for r in extra_results if isinstance(r, Exception)),
             )
 
-        # --- Stage 2: Platform discovery (primary source only) ---
-        discover_stops = [s for s in all_stops.values() if s.get("source") == primary_id]
+        # --- Stage 1c: Rail grid scan (train sources, rail product filter) ---
+        for src in rail_sources:
+            sid = _source_id(src)
+            bbox = busradar_config.source_bbox(src)
+            if bbox is None:
+                continue
+            points = _grid_points(bbox, RAIL_GRID_STEP_KM)
+            rail_results = await asyncio.gather(
+                *[
+                    _bounded(
+                        _fetch_stops_in_radius(
+                            client,
+                            la,
+                            lo,
+                            int(RAIL_GRID_STEP_KM * 1000),
+                            source=src,
+                            loc_filter=busradar_config.source_rail_filter(src),
+                        )
+                    )
+                    for la, lo in points
+                ],
+                return_exceptions=True,
+            )
+            rail_errors = 0
+            for r in rail_results:
+                if isinstance(r, Exception):
+                    rail_errors += 1
+                    continue
+                for loc in cast("list[dict[str, Any]]", r):
+                    stop = _parse_stop(loc, require_physical=False)
+                    if not stop or not stop["extId"]:
+                        continue
+                    stop["source"] = sid
+                    if stop["extId"] not in all_stops:
+                        all_stops[stop["extId"]] = stop
+            LOG.info(
+                "Rail source %s: %d grid points, %d errors",
+                sid or "?",
+                len(points),
+                rail_errors,
+            )
+
+        # --- Stage 2: Platform discovery (primary + rail sources) ---
+        rail_ids = {_source_id(src) for src in rail_sources}
+        rail_source_cfg = {_source_id(src): src for src in rail_sources}
+        discover_stops = [
+            s
+            for s in all_stops.values()
+            if s.get("source") == primary_id or s.get("source") in rail_ids
+        ]
         done = [0]
 
         async def _platforms_task(stop: dict[str, Any]) -> None:
-            sub_stops = await _bounded(_discover_platforms(client, stop["lid"]))
+            sid = str(stop.get("source") or primary_id)
+            if sid in rail_ids:
+                src_cfg = rail_source_cfg[sid]
+                sub_stops = await _bounded(
+                    _discover_platforms(
+                        client,
+                        stop["lid"],
+                        source=src_cfg,
+                        product_filter=busradar_config.source_rail_filter(src_cfg),
+                    )
+                )
+            else:
+                sub_stops = await _bounded(_discover_platforms(client, stop["lid"]))
             for sub in sub_stops:
                 if sub["extId"] not in all_stops:
-                    sub["source"] = primary_id
+                    sub["source"] = sid
                     all_stops[sub["extId"]] = sub
             done[0] += 1  # safe: single-threaded asyncio, no await between check and assign
             if done[0] % 500 == 0:

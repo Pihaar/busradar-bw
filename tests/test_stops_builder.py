@@ -83,6 +83,21 @@ class TestParseStop:
         assert _parse_stop(loc) is None
 
 
+class TestParseStopLidMetadataFallback:
+    def test_lid_metadata_supplies_gids_and_platform(self):
+        loc = {
+            "name": "Heidelberg Hauptbahnhof",
+            "lid": "A=1@O=Heidelberg Hauptbahnhof@L=8000156@i=A×de:08221:1160:4:5,b×DB_800015605@",
+            "extId": "8000156",
+            "type": "S",
+            "crd": {"x": 8674716, "y": 49403824},
+            "gidL": None,
+        }
+        result = _parse_stop(loc)
+        assert result is not None
+        assert result["platform"] == "5"
+
+
 class TestDistM:
     def test_identical_points(self):
         assert _dist_m(49.342, 8.66, 49.342, 8.66) == 0.0
@@ -460,6 +475,24 @@ class TestFetchStopsInRadius:
         monkeypatch.setattr(stops_builder, "_hafas_call", fake_call)
         assert await stops_builder._fetch_stops_in_radius(AsyncMock(), 49.3, 8.6, 5000) == []
 
+    @pytest.mark.asyncio
+    async def test_loc_filter_and_source_forwarded(self, monkeypatch):
+        seen = {}
+
+        async def fake_call(client, method, req, source=None):
+            seen["req"] = req
+            seen["source"] = source
+            return {"locL": [{"name": "Rail Stop"}]}
+
+        monkeypatch.setattr(stops_builder, "_hafas_call", fake_call)
+        src = {"id": "trains"}
+        out = await stops_builder._fetch_stops_in_radius(
+            AsyncMock(), 49.3, 8.6, 20000, source=src, loc_filter="31"
+        )
+        assert out == [{"name": "Rail Stop"}]
+        assert seen["source"] is src
+        assert seen["req"]["locFltrL"] == [{"type": "PROD", "mode": "INC", "value": "31"}]
+
 
 class TestDiscoverPlatforms:
     @pytest.mark.asyncio
@@ -539,6 +572,38 @@ class TestDiscoverPlatforms:
         assert len(out) == 1
         assert out[0]["extId"] == "c"
         assert out[0]["platform"] == ""
+
+    @pytest.mark.asyncio
+    async def test_lid_metadata_fallback_and_rail_filter(self, monkeypatch):
+        board = {
+            "common": {
+                "locL": [
+                    {
+                        "name": "Heidelberg Hauptbahnhof",
+                        "lid": "A=1@O=Heidelberg Hauptbahnhof@L=4981564@i=A×de:08221:1160:4:4,b×DB_800015604@",
+                        "extId": "4981564",
+                        "crd": {"x": 8674851, "y": 49403923},
+                        "gidL": None,
+                    }
+                ]
+            },
+            "jnyL": [{"stbStop": {"locX": 0}}],
+        }
+        calls = []
+
+        async def fake_call(client, method, req, source=None):
+            calls.append(
+                (source.get("id") if source else None, req["jnyFltrL"][0]["value"], req["type"])
+            )
+            return board if req["type"] == "DEP" else None
+
+        monkeypatch.setattr(stops_builder, "_hafas_call", fake_call)
+        out = await stops_builder._discover_platforms(
+            AsyncMock(), "A=1@L=1@", source={"id": "trains"}, product_filter="31"
+        )
+        assert len(out) == 1
+        assert out[0]["platform"] == "4"
+        assert calls == [("trains", "31", "DEP"), ("trains", "31", "ARR")]
 
 
 class TestIsStaleExceptionPaths:
@@ -1086,8 +1151,8 @@ class TestMultiSourceBuild:
         }
         calls = []
 
-        async def fake_fetch(client, lat, lon, radius, source=None):
-            calls.append(source)
+        async def fake_fetch(client, lat, lon, radius, source=None, loc_filter=None):
+            calls.append((source.get("id") if source else None, radius, loc_filter))
             return [primary] if source is None else []
 
         monkeypatch.setattr(stops_builder, "_fetch_stops_in_radius", fake_fetch)
@@ -1095,7 +1160,144 @@ class TestMultiSourceBuild:
         monkeypatch.setattr(stops_builder, "_find_redundant_stops_parallel", self._fake_redundant)
         result = await build_stops_cache()
         assert result is not None
-        assert calls == [None]
+        assert calls[0][0] is None
+        assert ("trains", 20000, "31") in calls
+
+    @pytest.mark.asyncio
+    async def test_rail_source_adds_stops_and_discovers_platforms(self, tmp_path, monkeypatch):
+        self._patch_grid(tmp_path, monkeypatch)
+        self._config(
+            monkeypatch,
+            [
+                {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+                {
+                    "id": "trains",
+                    "role": "trains",
+                    "endpoint": "https://trains.example/m",
+                    "aid": "T",
+                    "products": {"rail": 31},
+                    "bbox": [49.0, 8.0, 49.001, 8.001],
+                },
+                {
+                    "id": "trains_nobbox",
+                    "role": "trains",
+                    "endpoint": "https://trains2.example/m",
+                    "aid": "T2",
+                    "products": {"rail": 31},
+                },
+            ],
+        )
+        primary = {
+            "name": "Primary",
+            "lid": "A=1@L=1@",
+            "extId": "1",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": ["b×1"],
+        }
+        rail_loc = {
+            "name": "Heidelberg Hauptbahnhof",
+            "lid": "A=1@O=Heidelberg Hauptbahnhof@L=8000156@i=A×de:08221:1160:1:1,b×DB_800015600@",
+            "extId": "8000156",
+            "type": "S",
+            "crd": {"x": 8675444, "y": 49403564},
+            "gidL": None,
+        }
+        fetch_calls = []
+        discover_calls = []
+
+        async def fake_fetch(client, lat, lon, radius, source=None, loc_filter=None):
+            sid = source.get("id") if source else None
+            fetch_calls.append((sid, radius, loc_filter))
+            if source is None:
+                return [primary]
+            if sid == "trains":
+                return [
+                    rail_loc,
+                    dict(rail_loc),
+                    {"crd": {"x": 0, "y": 0}},
+                    {
+                        "name": "No Id",
+                        "extId": "",
+                        "type": "S",
+                        "crd": {"x": 8000000, "y": 49000000},
+                    },
+                ]
+            return []
+
+        async def fake_discover(client, lid, source=None, product_filter="32"):
+            sid = source.get("id") if source else None
+            discover_calls.append((lid, sid, product_filter))
+            if sid == "trains":
+                return [
+                    {
+                        "extId": "8000156",
+                        "name": "dup",
+                        "lat": 49.4,
+                        "lon": 8.6,
+                        "platform": "1",
+                    },
+                    {
+                        "extId": "4981564",
+                        "name": "HD Hbf",
+                        "lid": "A=1@O=HD Hbf@L=4981564@i=A×de:08221:1160:4:4,b×DB_800015604@",
+                        "lat": 49.4038,
+                        "lon": 8.6747,
+                        "platform": "4",
+                    },
+                ]
+            return []
+
+        monkeypatch.setattr(stops_builder, "_fetch_stops_in_radius", fake_fetch)
+        monkeypatch.setattr(stops_builder, "_discover_platforms", fake_discover)
+        monkeypatch.setattr(stops_builder, "_find_redundant_stops_parallel", self._fake_redundant)
+        result = await build_stops_cache()
+        assert result is not None
+        assert ("trains", 20000, "31") in fetch_calls
+        assert any(
+            lid == rail_loc["lid"] and sid == "trains" and filt == "31"
+            for lid, sid, filt in discover_calls
+        )
+        by_ext = {s["extId"]: s for s in result["stops"]}
+        assert by_ext["8000156"]["source"] == "trains"
+        assert by_ext["4981564"]["source"] == "trains"
+
+    @pytest.mark.asyncio
+    async def test_rail_scan_exception_keeps_primary(self, tmp_path, monkeypatch):
+        self._patch_grid(tmp_path, monkeypatch)
+        self._config(
+            monkeypatch,
+            [
+                {"id": "bw", "endpoint": "https://bw.example/m", "aid": "B"},
+                {
+                    "id": "trains",
+                    "role": "trains",
+                    "endpoint": "https://trains.example/m",
+                    "aid": "T",
+                    "products": {"rail": 31},
+                    "bbox": [49.0, 8.0, 49.001, 8.001],
+                },
+            ],
+        )
+        primary = {
+            "name": "Primary",
+            "lid": "A=1@L=1@",
+            "extId": "1",
+            "crd": {"x": 8000000, "y": 49000000},
+            "gidL": ["b×1"],
+        }
+
+        async def fake_fetch(client, lat, lon, radius, source=None, loc_filter=None):
+            if source is not None:
+                raise RuntimeError("rail down")
+            return [primary]
+
+        monkeypatch.setattr(stops_builder, "_fetch_stops_in_radius", fake_fetch)
+        monkeypatch.setattr(stops_builder, "_discover_platforms", self._fake_discover)
+        monkeypatch.setattr(stops_builder, "_find_redundant_stops_parallel", self._fake_redundant)
+        result = await build_stops_cache()
+        assert result is not None
+        assert result["count"] == 1
+        assert result["stops"][0]["source"] == "bw"
 
 
 class TestFindRedundantParallel:

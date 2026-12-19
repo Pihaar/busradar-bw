@@ -1,4 +1,13 @@
 -------------------------------------------------------------------
+Sat Dec 19 12:52:36 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- Stops cache: add a systematic rail stop cache from the configured train
+  source. LocGeoPos is scanned on a 20 km grid with the HAFAS rail product
+  filter (locFltrL), platform variants are discovered via StationBoard, and
+  train-source stops are allowed regardless of the bus provider selection.
+  Classify train-source stops as rail before SEV metadata.
+
+-------------------------------------------------------------------
 Sat Dec 19 12:31:57 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - SSE recovery: add targeted POST /api/stream/refresh (per-subscriber poke,

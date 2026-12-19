@@ -320,8 +320,11 @@ damit auch die Karten-Ecken abgedeckt sind.
   erzeugen keinen zusätzlichen Marker, sondern werden als `alternates` an den Markern
   angeboten (Quellenauswahl im Panel, kein Board-Merge). Quellen ohne DHID werden über
   Nähe/Namen derselben Haltestelle zugeordnet (Primärquelle zuerst, dann kleinere `bbox`),
-  ohne unterschiedliche Plattformen zu verschmelzen. `sources` filtert aktive Provider,
-  `modes` die Modus-Ebene (Client lädt ohne Züge `bus,sev`, mit Zügen `bus,sev,rail`).
+  ohne unterschiedliche Plattformen zu verschmelzen. `sources` filtert aktive Provider
+  (Train-Quellen bleiben davon unabhängig erlaubt), `modes` die Modus-Ebene (Client lädt
+  ohne Züge `bus,sev`, mit Zügen `bus,sev,rail`). Der Stops-Builder scannt zusätzlich die
+  konfigurierten Train-Quellen mit `LocGeoPos` und `locFltrL` (Rail-Produktfilter, 20-km-Raster)
+  und ergänzt Plattformen per `StationBoard` mit Rail-Filter.
   Die `StationBoard`-Anfrage trägt die Quelle des gewählten Eintrags; SSE-Pushes sind
   ebenfalls quellengebunden. Der Client hält die Gruppen in einer WeakMap (keine
   Selbstreferenzen in Cache-Daten); der Stops-Cache-Schlüssel ist `busradar_stops_v4`.
