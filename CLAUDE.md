@@ -320,7 +320,9 @@ damit auch die Karten-Ecken abgedeckt sind.
   erzeugen keinen zusätzlichen Marker, sondern werden als `alternates` an den Markern
   angeboten (Quellenauswahl im Panel, kein Board-Merge). Quellen ohne DHID werden über
   Nähe/Namen derselben Haltestelle zugeordnet (Primärquelle zuerst, dann kleinere `bbox`),
-  ohne unterschiedliche Plattformen zu verschmelzen. `sources` filtert aktive Provider
+  ohne unterschiedliche Plattformen zu verschmelzen. Abkürzungen werden normalisiert
+  (`Str.`/`Straße`, `Her.`/`Herrmann`, `Frhf`/`Friedhof`); exakte Namensgleichheit gilt bis
+  250 m, ähnliche Namen bis 75 m, reine Nähe bis 15 m. `sources` filtert aktive Provider
   (Train-Quellen bleiben davon unabhängig erlaubt), `modes` die Modus-Ebene (Client lädt
   ohne Züge `bus,sev`, mit Zügen `bus,sev,rail`). Der Stops-Builder scannt zusätzlich die
   konfigurierten Train-Quellen mit `LocGeoPos` und `locFltrL` (Rail-Produktfilter, 20-km-Raster)

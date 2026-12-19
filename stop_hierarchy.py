@@ -17,7 +17,8 @@ from typing import Any
 _LID_META_RE = re.compile(r"@i=([^@]+)@")
 _STOP_DEDUP_NEAR_M = 15.0
 _STOP_DEDUP_NAME_M = 75.0
-_STOP_DEDUP_CELL_DEG = 0.001
+_STOP_DEDUP_EXACT_NAME_M = 250.0
+_STOP_DEDUP_CELL_DEG = 0.005
 
 
 def gids_from_lid(lid: str) -> list[str]:
@@ -101,28 +102,65 @@ def _stop_distance_m(a: dict[str, Any], b: dict[str, Any]) -> float:
     return float(math.hypot(dlat, dlon))
 
 
+def _normalize_stop_token(tok: str) -> str:
+    if tok in ("hauptbahnhof", "hbf"):
+        return "bahnhof"
+    if tok == "str":
+        return "strasse"
+    if len(tok) > 3 and tok.endswith("str"):
+        return tok[:-3] + "strasse"
+    return tok
+
+
 def _stop_name_tokens(name: str) -> set[str]:
     normalized = str(name or "").lower().replace("ß", "ss")
     normalized = re.sub(r"\([^)]*\)", " ", normalized)
     normalized = re.sub(r"[^0-9a-zäöü]+", " ", normalized)
     tokens = set()
     for tok in normalized.split():
-        if tok in ("hauptbahnhof", "hbf"):
-            tok = "bahnhof"
+        tok = _normalize_stop_token(tok)
         if len(tok) > 1 and tok not in ("steig", "bus", "bf"):
             tokens.add(tok)
     return tokens
 
 
-def _stop_names_match(a: str, b: str) -> bool:
-    ta = _stop_name_tokens(a)
-    tb = _stop_name_tokens(b)
+def _tokens_match(a: str, b: str) -> bool:
+    """Match tokens including common abbreviations (Her./Herrmann, Frhf/Friedhof)."""
+    if a == b:
+        return True
+    if len(a) > len(b):
+        a, b = b, a
+    if len(a) < 3:
+        return False
+    if b.startswith(a):
+        return True
+    it = iter(b)
+    return all(ch in it for ch in a)
+
+
+def _token_sets_match(ta: set[str], tb: set[str]) -> bool:
     if not ta or not tb:
         return False
-    if ta <= tb or tb <= ta:
+    if len(ta) > len(tb):
+        ta, tb = tb, ta
+    used: set[str] = set()
+    matched = 0
+    for tok in sorted(ta):
+        for cand in sorted(tb):
+            if cand in used:
+                continue
+            if _tokens_match(tok, cand):
+                used.add(cand)
+                matched += 1
+                break
+    if matched == len(ta):
         return True
-    shared = len(ta & tb)
-    return shared * 4 >= len(ta | tb) * 3
+    union = len(ta) + len(tb) - matched
+    return matched * 4 >= union * 3
+
+
+def _stop_names_match(a: str, b: str) -> bool:
+    return _token_sets_match(_stop_name_tokens(a), _stop_name_tokens(b))
 
 
 def fallback_stops_match(
@@ -134,8 +172,16 @@ def fallback_stops_match(
     distance = _stop_distance_m(a, b)
     if distance <= _STOP_DEDUP_NEAR_M:
         return True
+    if distance > _STOP_DEDUP_EXACT_NAME_M:
+        return False
+    ta = _stop_name_tokens(str(a.get("name") or ""))
+    tb = _stop_name_tokens(str(b.get("name") or ""))
+    if not ta or not tb:
+        return False
+    if ta == tb:
+        return True
     if distance <= _STOP_DEDUP_NAME_M:
-        return _stop_names_match(str(a.get("name") or ""), str(b.get("name") or ""))
+        return _token_sets_match(ta, tb)
     return False
 
 

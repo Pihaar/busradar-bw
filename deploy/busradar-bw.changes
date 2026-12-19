@@ -1,4 +1,13 @@
 -------------------------------------------------------------------
+Sat Dec 19 16:02:13 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- Stops: group duplicate BW/RMV stops whose names use abbreviations or
+  whose source coordinates differ slightly. Normalize street abbreviations
+  (Str./Straße), match common token abbreviations (Her./Herrmann,
+  Frhf/Friedhof), allow exact normalized names within 250 m, and enlarge
+  the spatial bucket so all nearby parent groups are considered.
+
+-------------------------------------------------------------------
 Sat Dec 19 12:52:36 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - Stops cache: add a systematic rail stop cache from the configured train

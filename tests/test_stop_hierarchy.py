@@ -143,6 +143,101 @@ class TestFallbackAndFilters:
         )
         assert not sh._stop_names_match("", "Rathaus")
         assert not sh._stop_names_match("Rathaus", "Bus")
+
+    def test_token_normalization_and_fuzzy_abbreviations(self) -> None:
+        assert sh._stop_name_tokens("Hauptstr.") == {"hauptstrasse"}
+        assert sh._stop_name_tokens("Str.") == {"strasse"}
+        assert sh._stop_name_tokens("Bahnhofstr") == {"bahnhofstrasse"}
+        assert sh._normalize_stop_token("hbf") == "bahnhof"
+        assert sh._tokens_match("gleich", "gleich")
+        assert sh._tokens_match("her", "herrmann")
+        assert sh._tokens_match("frhf", "friedhof")
+        assert sh._tokens_match("friedhof", "frhf")
+        assert not sh._tokens_match("ab", "abc")
+        assert not sh._tokens_match("xyz", "abc")
+        assert not sh._tokens_match("her", "xyz")
+        # Candidate already used in the larger set is skipped.
+        assert not sh._token_sets_match({"her", "herr"}, {"herrmann", "xyz"})
+
+    def test_reported_duplicate_pairs_match(self) -> None:
+        pairs = [
+            (
+                "Sandhausen Herrmann-Löns-Weg/Friedhof",
+                49.341853,
+                8.644549,
+                "Sandhausen, Her.-Löns-Weg/Frhf",
+                49.341691,
+                8.644351,
+            ),
+            (
+                "Sandhausen Stranggasse",
+                49.345574,
+                8.650014,
+                "Sandhausen, Stranggasse",
+                49.347183,
+                8.649466,
+            ),
+            (
+                "St. Ilgen Theodor-Heuss-Straße",
+                49.339003,
+                8.673898,
+                "St. Ilgen, Theodor-Heuss-Str.",
+                49.338859,
+                8.673692,
+            ),
+        ]
+        for i, (bw_name, bw_lat, bw_lon, rmv_name, rmv_lat, rmv_lon) in enumerate(pairs):
+            bw = _stop(
+                _lid(f"A×de:08226:{3490 + i},b×BRN_{i}"),
+                bw_name,
+                bw_lat,
+                bw_lon,
+                "bw",
+            )
+            rmv = _stop(f"rmv-{i}", rmv_name, rmv_lat, rmv_lon, "rmv")
+            assert sh.fallback_stops_match(bw, rmv), (bw_name, rmv_name)
+            out = sh.group_stops([bw, rmv], priority={"bw": 0, "rmv": 1})
+            assert len(out) == 1
+            assert out[0]["source"] == "bw"
+            assert [a["source"] for a in out[0].get("alternates", [])] == ["rmv"]
+
+    def test_exact_name_distance_and_similar_name_distance_bounds(self) -> None:
+        exact_near = {
+            "name": "Sandhausen Stranggasse",
+            "lat": 49.345574,
+            "lon": 8.650014,
+            "mode": "bus",
+        }
+        exact_183 = {
+            "name": "Sandhausen, Stranggasse",
+            "lat": 49.347183,
+            "lon": 8.649466,
+            "mode": "bus",
+        }
+        exact_far = {
+            "name": "Sandhausen Stranggasse",
+            "lat": 49.3484,
+            "lon": 8.650014,
+            "mode": "bus",
+        }
+        assert sh.fallback_stops_match(exact_near, exact_183)
+        assert not sh.fallback_stops_match(exact_near, exact_far)
+        sim_near = {
+            "name": "Sandhausen Herrmann-Löns-Weg/Friedhof",
+            "lat": 49.341853,
+            "lon": 8.644549,
+            "mode": "bus",
+        }
+        sim_183 = {
+            "name": "Sandhausen, Her.-Löns-Weg/Frhf",
+            "lat": 49.3435,
+            "lon": 8.644549,
+            "mode": "bus",
+        }
+        assert not sh.fallback_stops_match(sim_near, sim_183)
+        no_name = {"name": "", "lat": 49.341853, "lon": 8.644549, "mode": "bus"}
+        other = {"name": "Rathaus", "lat": 49.342, "lon": 8.644549, "mode": "bus"}
+        assert not sh.fallback_stops_match(no_name, other)
         assert not sh._stop_names_match("Rathaus Sandhausen", "Rathaus Heidelberg")
 
     def test_source_and_mode_allowed(self) -> None:
