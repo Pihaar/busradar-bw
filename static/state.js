@@ -112,6 +112,13 @@ export var state = {
   _versionUpdateBannerShown: false,
 };
 
+// Buses and trains have separate marker maps but share selection/follow
+// lookups by JID.
+export function findVehicleEntry(jid) {
+  if (!jid) return null;
+  return state.vehicles.get(jid) || state.trains.get(jid) || null;
+}
+
 // === I18N ===
 export function t(key, params) {
   var lang = (settings.current && settings.current.lang) || 'de';

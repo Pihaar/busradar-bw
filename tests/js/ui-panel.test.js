@@ -65,6 +65,7 @@ beforeEach(() => {
   state.selectedJid = null;
   state.selectedStop = null;
   state.followBus = false;
+  state.trains = new Map();
   state.panelState = 'hidden';
   state._activeTab = null;
   state._tabMode = null;
@@ -515,6 +516,16 @@ describe('ui.initJourneyActions — follow button', () => {
   it('follow-on for a live bus far away jumps the view (dist > 3000)', () => {
     state.selectedJid = 'J';
     state.vehicles = new Map([['J', { data: { lat: 49.5, lon: 8.8 } }]]);
+    state.map = mapStub({ getCenter: () => ({ distanceTo: () => 5000 }) });
+    document.getElementById('btn-follow').click();
+    expect(state.map.setView).toHaveBeenCalled();
+    expect(state._followPanning).toBe(false);
+  });
+
+  it('follow-on for a live train finds its entry in state.trains', () => {
+    state.selectedJid = 'T';
+    state.vehicles = new Map();
+    state.trains = new Map([['T', { data: { lat: 49.5, lon: 8.8 } }]]);
     state.map = mapStub({ getCenter: () => ({ distanceTo: () => 5000 }) });
     document.getElementById('btn-follow').click();
     expect(state.map.setView).toHaveBeenCalled();

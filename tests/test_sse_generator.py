@@ -1281,6 +1281,242 @@ class TestTrainFetch:
         assert request["trainPosMode"] == "CALC"
         assert request["maxJny"] == 1000
 
+    def _train(
+        self,
+        *,
+        line="S3",
+        line_full=None,
+        date="201226",
+        start_stop="8000191",
+        start_time="1721",
+        end_stop="8000376",
+        end_time="1909",
+        direction="Germersheim",
+        lat=49.46,
+        lon=8.50,
+        delay=None,
+        stops=None,
+    ):
+        self._zi = getattr(self, "_zi", 0) + 1
+        jid = (
+            f"2|#VN#1#ST#1797622026#PI#0#ZI#{self._zi}#TA#0#DA#{date}#"
+            f"1S#{start_stop}#1T#{start_time}#LS#{end_stop}#LT#{end_time}#"
+            f"PU#80#RT#3#CA#DBS#ZE#{line}#ZB#      {line}#"
+            f"PC#4#FR#{start_stop}#FT#{start_time}#TO#{end_stop}#TT#{end_time}#"
+        )
+        return {
+            "jid": jid,
+            "line": line,
+            "lineFull": line if line_full is None else line_full,
+            "direction": direction,
+            "lat": lat,
+            "lon": lon,
+            "delay": delay,
+            "stops": ([{"name": start_stop}, {"name": end_stop}] if stops is None else stops),
+        }
+
+    def _dedupe(self, trains, products=None):
+        keys = {t["jid"]: f"{t.get('line')}|default" for t in trains}
+        if products:
+            keys.update(products)
+        return sse_handler._dedupe_train_journeys(trains, keys)
+
+    def test_jid_minute_parses_times_and_day_offsets(self):
+        assert sse_handler._jid_minute("642") == 6 * 60 + 42
+        assert sse_handler._jid_minute("1721") == 17 * 60 + 21
+        assert sse_handler._jid_minute("10034") == 1440 + 34
+        assert sse_handler._jid_minute("12") is None
+        assert sse_handler._jid_minute("1760") is None
+
+    def test_train_product_keys_maps_jid_to_prod_index(self):
+        assert sse_handler._train_product_keys({}) == {}
+        res = {
+            "jnyL": [
+                {"jid": "J1", "prodX": 0},
+                {"jid": "", "prodX": 1},
+                {"jid": "J2", "prodX": "bad"},
+                {"jid": "J3", "prodX": 2},
+                {"jid": "J1", "prodX": 3},
+            ]
+        }
+        assert sse_handler._train_product_keys(res) == {"J1": "0", "J3": "2"}
+
+    def test_dedupes_partial_prefix_same_product(self):
+        short = self._train(end_stop="8000376", end_time="1909")
+        long = self._train(end_stop="8000191", end_time="1950")
+        assert self._dedupe([short, long]) == [long]
+
+    def test_dedupes_partial_suffix_same_product_non_loop(self):
+        long = self._train(
+            start_stop="8011201", start_time="1736", end_stop="8010004", end_time="1858"
+        )
+        short = self._train(
+            start_stop="8098160", start_time="1804", end_stop="8010004", end_time="1858"
+        )
+        assert self._dedupe([short, long]) == [long]
+
+    def test_dedupes_wrapped_midnight_duration(self):
+        short = self._train(start_time="2317", end_stop="8000376", end_time="0020")
+        long = self._train(start_time="2317", end_stop="8000191", end_time="0050")
+        assert self._dedupe([short, long]) == [long]
+
+    def test_exact_duplicate_prefers_live_data_and_keeps_line_metadata(self):
+        stops = [{"name": "Uelzen"}, {"name": "Hamburg Hbf"}]
+        real = self._train(
+            line="RE3",
+            start_stop="4913168",
+            end_stop="4313150",
+            start_time="1800",
+            end_time="1905",
+            stops=stops,
+        )
+        live = self._train(
+            line="RE3",
+            start_stop="8000168",
+            end_stop="8002549",
+            start_time="1800",
+            end_time="1905",
+            delay=0,
+            stops=stops,
+        )
+        assert self._dedupe([real, live]) == [live]
+
+    def test_exact_duplicate_prefers_alpha_line_label(self):
+        stops = [{"name": "Essen(Ruhr) Hbf"}, {"name": "München Hbf"}]
+        uuu = self._train(
+            line="2821",
+            start_time="1551",
+            end_time="2107",
+            delay=14,
+            stops=stops,
+        )
+        ice = self._train(
+            line="ICE 725",
+            start_time="1551",
+            end_time="2107",
+            delay=14,
+            stops=stops,
+        )
+        assert self._dedupe([uuu, ice]) == [ice]
+
+    def test_exact_timing_with_different_stop_names_is_kept(self):
+        a = self._train(
+            line="2821",
+            start_time="1551",
+            end_time="2107",
+            stops=[{"name": "A"}, {"name": "B"}],
+        )
+        b = self._train(
+            line="2821",
+            start_time="1551",
+            end_time="2107",
+            stops=[{"name": "A"}, {"name": "C"}],
+        )
+        assert self._dedupe([a, b]) == [a, b]
+
+    def test_keeps_nested_legs_with_distinct_products(self):
+        long = self._train(
+            start_stop="8006486",
+            start_time="1702",
+            end_stop="8000080",
+            end_time="1852",
+            direction="Dortmund",
+        )
+        short = self._train(
+            start_stop="4985407",
+            start_time="1718",
+            end_stop="8000080",
+            end_time="1852",
+            direction="Dortmund",
+        )
+        products = {long["jid"]: "re57|175", short["jid"]: "re57|176"}
+        assert self._dedupe([short, long], products=products) == [short, long]
+
+    def test_keeps_nested_legs_without_product_key(self):
+        short = self._train(end_stop="8000376", end_time="1909")
+        long = self._train(end_stop="8000191", end_time="1950")
+        products = {short["jid"]: "", long["jid"]: ""}
+        assert self._dedupe([short, long], products=products) == [short, long]
+
+    def test_keeps_distinct_trains_even_at_same_position(self):
+        short = self._train()
+        long = self._train(end_stop="8000191", end_time="1950")
+        variants = [
+            [short, self._train(end_stop="8000191", end_time="1950", direction="Karlsruhe Hbf")],
+            [short, self._train(end_stop="8000191", end_time="1950", line="S33")],
+            [short, self._train(end_stop="8000191", end_time="1950", lat=49.461)],
+            [short, self._train(end_stop="8000191", end_time="1950", date="211226")],
+            [short, self._train(end_stop="8000191", end_time="1950", start_time="1722")],
+            [
+                short,
+                self._train(
+                    start_stop="8000376", start_time="1721", end_stop="8000376", end_time="1910"
+                ),
+            ],
+            [
+                short,
+                self._train(
+                    start_stop="8000376", start_time="1600", end_stop="8000191", end_time="1950"
+                ),
+            ],
+        ]
+        for pair in variants:
+            assert self._dedupe(pair) == pair
+        # Same interval (equal duration) is also left alone.
+        equal = [long, self._train(end_stop="8000376", end_time="1950")]
+        assert self._dedupe(equal) == equal
+        # A closed-loop train with overlapping but non-nested endpoints stays.
+        disjoint = [
+            short,
+            self._train(start_time="1600", end_time="1700", end_stop="8000191"),
+        ]
+        assert self._dedupe(disjoint) == disjoint
+
+    def test_invalid_trip_metadata_is_kept(self):
+        base = self._train()
+        invalid = [
+            {**base, "line": ""},
+            {**base, "line": "?"},
+            {**base, "direction": ""},
+            {**base, "direction": "?"},
+            {**base, "lat": None},
+            {**base, "lon": "8.5"},
+            {**base, "jid": "plain"},
+            {**base, "jid": base["jid"].replace("#DA#201226#", "#DA#")},
+            {**base, "jid": base["jid"].replace("#1S#8000191#", "")},
+            {**base, "jid": base["jid"].replace("#1T#1721#", "#1T#")},
+            {**base, "jid": base["jid"].replace("#LS#8000376#", "")},
+            {**base, "jid": base["jid"].replace("#LT#1909#", "#LT#")},
+            {**base, "jid": base["jid"].replace("#1T#1721#", "#1T#1760#")},
+            {**base, "jid": base["jid"].replace("#LT#1909#", "#LT#1960#")},
+        ]
+        for train in invalid:
+            assert sse_handler._train_trip_info(train) is None
+        long = self._train(end_stop="8000191", end_time="1950")
+        assert self._dedupe([invalid[0], base, long]) == [
+            invalid[0],
+            long,
+        ]
+
+    def test_single_valid_journey_is_kept(self):
+        long = self._train(end_stop="8000191", end_time="1950")
+        assert self._dedupe([long]) == [long]
+
+    @pytest.mark.asyncio
+    async def test_fetch_dedupes_partial_and_round_trip(self, monkeypatch):
+        self._configure(monkeypatch)
+        short = self._train(end_stop="8000376", end_time="1909")
+        long = self._train(end_stop="8000191", end_time="1950")
+
+        async def fake(app, method, req, source=None):
+            return {"jnyL": [{**short, "prodX": 0}, {**long, "prodX": 0}]}
+
+        monkeypatch.setattr(proxy, "_hafas_call_via_app", fake)
+        monkeypatch.setattr(proxy, "_flatten_vehicles", lambda res: res["jnyL"])
+        out = await sse_handler._fetch_trains_for_viewport(None, (49.0, 8.0, 49.5, 9.0))
+        assert [t["jid"] for t in out["trains"]] == [long["jid"]]
+        assert out["trains"][0]["source"] == "trains"
+
     @pytest.mark.asyncio
     async def test_no_train_source_returns_not_configured(self, monkeypatch):
         self._configure(monkeypatch, with_train=False)

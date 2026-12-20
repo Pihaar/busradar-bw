@@ -26,6 +26,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncGenerator, Awaitable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -211,7 +212,9 @@ def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 _TRIP_DATE_RE = re.compile(r"#DA#([0-9]{4,8})#")
+_TRIP_START_STOP_RE = re.compile(r"#1S#([^#]+)#")
 _TRIP_START_RE = re.compile(r"#1T#([0-9]{3,6})#")
+_TRIP_END_STOP_RE = re.compile(r"#LS#([^#]+)#")
 _TRIP_END_RE = re.compile(r"#LT#([0-9]{3,6})#")
 _TRIP_LINE_RE = re.compile(r"#ZE#([^#]+)#")
 
@@ -231,6 +234,160 @@ def _trip_key(vehicle: dict[str, Any]) -> tuple[str, str, str, str] | None:
     if not (line and date and start and end):
         return None
     return (line, date.group(1), start.group(1), end.group(1))
+
+
+@dataclass(frozen=True)
+class _TrainTrip:
+    line: str
+    date: str
+    direction: str
+    lat: float
+    lon: float
+    start_stop: str
+    start_min: int
+    end_stop: str
+    end_min: int
+    duration: int
+    stop_names: tuple[str, ...]
+
+
+def _jid_minute(raw: str) -> int | None:
+    if len(raw) < 3:
+        return None
+    offset = 0
+    hhmm = raw
+    if len(raw) > 4:
+        offset = int(raw[:-4])
+        hhmm = raw[-4:]
+    hour = int(hhmm[:-2])
+    minute = int(hhmm[-2:])
+    if minute >= 60:
+        return None
+    return offset * 1440 + hour * 60 + minute
+
+
+def _train_trip_info(train: dict[str, Any]) -> _TrainTrip | None:
+    jid = str(train.get("jid") or "")
+    line = str(train.get("line") or "").strip().casefold()
+    direction = str(train.get("direction") or "").strip().casefold()
+    lat = train.get("lat")
+    lon = train.get("lon")
+    date = _TRIP_DATE_RE.search(jid)
+    start_stop = _TRIP_START_STOP_RE.search(jid)
+    start_time = _TRIP_START_RE.search(jid)
+    end_stop = _TRIP_END_STOP_RE.search(jid)
+    end_time = _TRIP_END_RE.search(jid)
+    if (
+        line in ("", "?")
+        or direction in ("", "?")
+        or date is None
+        or start_stop is None
+        or start_time is None
+        or end_stop is None
+        or end_time is None
+        or not isinstance(lat, (int, float))
+        or not isinstance(lon, (int, float))
+    ):
+        return None
+    start_min = _jid_minute(start_time.group(1))
+    end_min = _jid_minute(end_time.group(1))
+    if start_min is None or end_min is None:
+        return None
+    duration = end_min - start_min
+    if duration < 0:
+        duration += 1440
+    end_abs = start_min + duration
+    stop_names = tuple(
+        str(stop.get("name") or "").strip().casefold() for stop in (train.get("stops") or [])
+    )
+    return _TrainTrip(
+        line=line,
+        date=date.group(1),
+        direction=direction,
+        lat=float(lat),
+        lon=float(lon),
+        start_stop=start_stop.group(1),
+        start_min=start_min,
+        end_stop=end_stop.group(1),
+        end_min=end_abs,
+        duration=duration,
+        stop_names=stop_names,
+    )
+
+
+def _train_product_keys(res: dict[str, Any]) -> dict[str, str]:
+    keys: dict[str, str] = {}
+    for raw in res.get("jnyL", []):
+        jid = raw.get("jid")
+        prod_idx = raw.get("prodX")
+        if isinstance(jid, str) and jid and isinstance(prod_idx, int):
+            keys.setdefault(jid, str(prod_idx))
+    return keys
+
+
+def _train_dup_rank(train: dict[str, Any]) -> tuple[int, int]:
+    label = str(train.get("lineFull") or train.get("line") or "")
+    letters = sum(1 for ch in label if ch.isalpha())
+    live = 1 if train.get("delay") is not None else 0
+    return (letters, live)
+
+
+def _dedupe_train_journeys(
+    trains: list[dict[str, Any]], product_keys: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Collapse duplicate Journey records for the same physical train:
+    - exact duplicates (same date, direction, position, start/end times and
+      stop-name sequence, even when stop IDs or labels differ), keeping the
+      entry with the better line label and live data;
+    - a partial leg Journey nested in a longer through Journey (same start or
+      end stop/time) only when both share the same HAFAS product, so coupled
+      portions of a Flügelung with distinct train products stay separate."""
+    groups: dict[tuple[str, str, float, float], list[tuple[int, _TrainTrip, str]]] = {}
+    for idx, train in enumerate(trains):
+        info = _train_trip_info(train)
+        if info is None:
+            continue
+        jid = str(train.get("jid") or "")
+        key = (info.date, info.direction, info.lat, info.lon)
+        groups.setdefault(key, []).append((idx, info, product_keys.get(jid, "")))
+    dropped: set[int] = set()
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        exact_groups: dict[tuple[int, int, tuple[str, ...]], list[tuple[int, _TrainTrip, str]]] = {}
+        for item in members:
+            info = item[1]
+            exact_key = (info.start_min, info.duration, info.stop_names)
+            exact_groups.setdefault(exact_key, []).append(item)
+        survivors: list[tuple[int, _TrainTrip, str]] = []
+        for exact_members in exact_groups.values():
+            if len(exact_members) == 1:
+                survivors.append(exact_members[0])
+                continue
+            keep = max(exact_members, key=lambda item: _train_dup_rank(trains[item[0]]))
+            survivors.append(keep)
+            for item in exact_members:
+                if item[0] != keep[0]:
+                    dropped.add(item[0])
+        ordered = sorted(survivors, key=lambda item: item[1].duration, reverse=True)
+        kept: list[tuple[int, _TrainTrip, str]] = []
+        for idx, short, short_key in ordered:
+            if any(
+                long_key
+                and long_key == short_key
+                and long.duration > short.duration
+                and (
+                    (long.start_stop == short.start_stop and long.start_min == short.start_min)
+                    or (long.end_stop == short.end_stop and long.end_min == short.end_min)
+                )
+                for _, long, long_key in kept
+            ):
+                dropped.add(idx)
+            else:
+                kept.append((idx, short, short_key))
+    if not dropped:
+        return trains
+    return [train for idx, train in enumerate(trains) if idx not in dropped]
 
 
 def _has_live_data(vehicle: dict[str, Any]) -> bool:
@@ -524,12 +681,14 @@ async def _fetch_trains_for_viewport(
                 continue
             if jid:
                 seen.add(jid)
+            trains.append(train)
+        trains = _dedupe_train_journeys(trains, _train_product_keys(res))
+        for train in trains:
             train["source"] = source_id
             for stop in train.get("stops", []):
                 stop["source"] = source_id
                 stop["mode"] = "rail"
                 stop["board_source"] = source_id
-            trains.append(train)
         return {"trains": trains}
 
     return await cached_singleflight(

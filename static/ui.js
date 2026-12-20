@@ -19,6 +19,7 @@ import {
   stopPlatforms,
   HAFAS_PARTIAL_CANCELLATION_CODE,
   SSE_BOARD_DUR,
+  findVehicleEntry,
 } from './state.js';
 import { api, urlState, trackedFetch } from './api.js';
 import { markers, stopsLayer } from './map.js';
@@ -608,7 +609,7 @@ export var ui = {
             }
           }
         } else {
-          var entry = state.vehicles.get(state.selectedJid);
+          var entry = findVehicleEntry(state.selectedJid);
           if (entry) {
             var target = L.latLng(entry.data.lat, entry.data.lon);
             var dist = state.map.getCenter().distanceTo(target);

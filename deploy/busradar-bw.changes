@@ -1,4 +1,15 @@
 -------------------------------------------------------------------
+Sun Dec 20 17:53:35 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
+
+- Train follow: add a shared bus/train lookup so "Fahrzeug folgen" pans to
+  and follows trains; train SSE frames drive the follow-pan and bus frames
+  no longer cancel an active train follow.
+- Train dedup: collapse duplicate HAFAS Journey records for the same train,
+  including exact-metadata duplicates and partial legs nested in a longer
+  through journey with the same HAFAS product. Keep coupled Flügelung
+  portions with distinct products and handle day-offset JID times.
+
+-------------------------------------------------------------------
 Sat Dec 19 16:02:13 UTC 2026 - Pihaar <pihaar@users.noreply.github.com>
 
 - Stops: group duplicate BW/RMV stops whose names use abbreviations or

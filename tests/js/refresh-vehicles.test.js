@@ -127,6 +127,7 @@ beforeEach(() => {
 
   state.map = makeMap();
   state.vehicles = new Map();
+  state.trains = new Map();
   state.allStops = new Map();
   state.selectedJid = null;
   state.selectedStop = null;
@@ -298,6 +299,18 @@ describe('_handleVehiclesPayload — follow-bus pan', () => {
     state._notStartedJid = 'JNS';
     feed({ vehicles: [] });
     expect(uiMock._disableFollow).not.toHaveBeenCalled();
+  });
+
+  it('keeps follow active for a selected train across bus payloads', () => {
+    state.followBus = true;
+    state.selectedJid = 'TRAIN1';
+    state.trains.set('TRAIN1', {
+      data: { lat: 49.35, lon: 8.67 },
+      marker: { setLatLng: vi.fn() },
+    });
+    feed({ vehicles: [] });
+    expect(uiMock._disableFollow).not.toHaveBeenCalled();
+    expect(state.map.panTo).not.toHaveBeenCalled();
   });
 });
 

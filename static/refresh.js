@@ -10,6 +10,7 @@ import {
   derivedServerNowMin,
   debugLog,
   collapseReplacementStops,
+  findVehicleEntry,
 } from './state.js';
 import { api, trackedFetch } from './api.js';
 import {
@@ -1458,6 +1459,12 @@ function _handleTrainsPayload(data) {
   if (typeof stopsLayer.updateTrainStops === 'function') {
     stopsLayer.updateTrainStops(data.trains || []);
   }
+  if (state.followBus && state.selectedJid) {
+    const followEntry = state.trains.get(state.selectedJid);
+    if (followEntry) {
+      _followPanTo(followEntry.data.lat, followEntry.data.lon);
+    }
+  }
 }
 
 function _dateDayNumber(ymd) {
@@ -1540,9 +1547,10 @@ function _handleVehiclesPayload(data) {
   if (state.followBus && state.selectedJid) {
     const followEntry = state.vehicles.get(state.selectedJid);
     if (!followEntry) {
-      // Selected bus is exempt from removal, so this is rare; if it truly
-      // vanished and isn't a not-yet-started journey, stop following.
-      if (!state._notStartedJid) ui._disableFollow();
+      // Train entries live in state.trains and are panned by the trains
+      // handler; only stop following when the selected JID is in neither map
+      // and isn't a not-yet-started journey.
+      if (!state._notStartedJid && !findVehicleEntry(state.selectedJid)) ui._disableFollow();
     } else if (followEntry.missedCycles === 0) {
       // Bus is in the ring — pan to its vehicles-payload position (smooth,
       // carries bearing). When the bus leaves the ring/viewport it drops to

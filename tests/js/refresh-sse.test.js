@@ -1293,4 +1293,35 @@ describe('train SSE layer', () => {
     instances[0].fire('trains', JSON.stringify({ enabled: false, expired: true }));
     expect(trainMarkersMock.clear).toHaveBeenCalled();
   });
+
+  it('pans to the followed train on train payloads', () => {
+    state.map = makeMap();
+    state.map.getCenter = () => ({ lat: 49.342, lng: 8.66, distanceTo: () => 800 });
+    state.followBus = true;
+    state.selectedJid = 'T1';
+    state.trains = new Map([['T1', { data: { lat: 49.35, lon: 8.67 }, marker: {} }]]);
+    startStream();
+    instances[0].fire(
+      'trains',
+      JSON.stringify({ enabled: true, remaining: 1800, trains: [{ jid: 'T1' }] }),
+    );
+    expect(state.map.panTo).toHaveBeenCalledOnce();
+    expect(state.map.setView).not.toHaveBeenCalled();
+    clearTimeout(state._followPanTimeout);
+    state._followPanTimeout = null;
+    state._followPanning = false;
+  });
+
+  it('does not pan train follow without a matching train entry or JID', () => {
+    state.map = makeMap();
+    state.map.getCenter = () => ({ lat: 49.342, lng: 8.66, distanceTo: () => 800 });
+    state.followBus = true;
+    state.selectedJid = 'MISSING';
+    startStream();
+    instances[0].fire('trains', JSON.stringify({ enabled: true, remaining: 1800, trains: [] }));
+    expect(state.map.panTo).not.toHaveBeenCalled();
+    state.selectedJid = null;
+    instances[0].fire('trains', JSON.stringify({ enabled: true, remaining: 1700, trains: [] }));
+    expect(state.map.panTo).not.toHaveBeenCalled();
+  });
 });

@@ -384,7 +384,13 @@ deshalb deaktiviert. Der Client persistiert `{until: epoch_ms}` unter
 `busradar_train_state_v1`; nach einem Reload sendet er die Restlaufzeit an
 `POST /api/stream/trains` (`remaining`, serverseitig auf 30 min geklemmt) und setzt Countdown/Marker
 fort, statt einen neuen Slot zu starten. Die Fahrtliste labelt interne
-HAFAS-Werte als Zugnummer und Fahrzeugumlauf.
+HAFAS-Werte als Zugnummer und Fahrzeugumlauf. „Fahrzeug folgen“ nutzt einen
+gemeinsamen Lookup für Bus- und Zugmarker; `_handleTrainsPayload` pannt auf die
+Zugposition. `_fetch_trains_for_viewport` dedupliziert exakte Journey-Dubletten
+(gleiche Zeiten, Position und Halte-Namen, auch bei abweichenden Stop-IDs oder
+Linienlabels) und Teilstrecken einer Durchbindung mit gleichem HAFAS-Produkt
+(`prodX`), ohne Flügelungen mit verschiedenen Produkten zu verbinden; JID-Zeiten
+mit Tagesoffset werden dabei berücksichtigt.
 
 ### Verspätungs-Farbcodierung (`getDelayClass` in `state.js`)
 
